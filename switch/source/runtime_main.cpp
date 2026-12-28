@@ -42,7 +42,9 @@ extern "C" int setenv(const char*, const char*, int);
 #include "frame_queue.h"
 #include "menu.h"
 #include "render_dk.h"
+#include "keyboard.h"
 #include "save_cards.h"
+#include "users.h"
 #include "texture_pack.h"
 
 // ---- Crash diagnostics ----
@@ -60,6 +62,7 @@ u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
 u32 __nx_exception_ignoredebug = 1;
 }
 
+namespace fepor_nx { void loading_art(uint32_t* argb); }
 namespace {
 
 char* crash_str(char* p, char* end, const char* s) {
@@ -344,7 +347,8 @@ std::string open_disc_image(std::string* problems) {
 // Put the card chosen in the menu into slot A.
 void insert_card() {
     fepor_nx::SaveCards& cards = fepor_nx::save_cards();
-    const int card = cards.wanted.load();
+    int card = cards.wanted.load();
+    if (struct stat st; card && ::stat(fepor_nx::SaveCards::folder(card).c_str(), &st) != 0) card = 0;  // another user's
     const std::string folder = fepor_nx::SaveCards::folder(card);
     MemCard mc;
     std::string err;
@@ -390,7 +394,19 @@ uint32_t g_entry = 0;
 bool g_guest_started = false;
 fepor_nx::AudioOut* g_audio = nullptr;
 
+// The clock of the processor for loading: 1785 MHz instead of 1020. The graphics chip is slow then, so it
+// must never last into the game.
+void loading_speed() {
+    static bool fast = false;
+    const bool want = fepor::rt::loading.load(std::memory_order_relaxed) && appletGetAppletType() == AppletType_Application;
+    if (want == fast) return;
+    fast = want;
+    const Result r = appletSetCpuBoostMode(want ? ApmCpuBoostMode_FastLoad : ApmCpuBoostMode_Normal);
+    fepor::rt::log_printf("loading: %s speed (%x)\n", want ? "fast" : "normal", r);
+}
+
 void audio_tick() {
+    loading_speed();
     if (g_audio) g_audio->pump();
 }
 
@@ -505,7 +521,15 @@ int main(int, char**) {
     fepor::rt::log_printf("boot: disc %s, %llu bytes (%s)\n", g_disc.game_id().c_str(),
                           (unsigned long long)g_disc.size(), discFile.c_str());
 
+    {
+        const std::string saves = fepor_nx::choose_user(kSavesDir);
+        make_dir(saves.c_str());
+        fepor_nx::SaveCards::set_base(saves);
+    }
     insert_card();
+    if (const std::time_t now = fepor_nx::local_time(std::time(nullptr)); now > 946684800) m.set_date(uint64_t(now - 946684800));
+    fepor_nx::keyboard_start();
+    fepor::rt::picture_drawn = fepor_nx::loading_art;
 
     auto queue = std::make_shared<FrameQueue>();
     m.hw.set_sink(fepor::rt::make_frame_sink(queue));

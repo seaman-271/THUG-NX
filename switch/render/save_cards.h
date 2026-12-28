@@ -26,6 +26,7 @@ public:
     std::atomic<int> shown{0};    // selected in the menu
 
     static std::string folder(int card);
+    static void set_base(const std::string& saves);  // the folder of card 1
     void scan();       // look at the folders again
     int add();         // make the next free card; -1 when there is none or the SD card refuses
     void step(int d);  // select the next or previous card

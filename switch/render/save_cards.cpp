@@ -12,7 +12,7 @@
 
 namespace fepor_nx {
 namespace {
-constexpr const char* kSaves = "sdmc:/switch/thug-nx/saves";
+std::string g_saves = "sdmc:/switch/thug-nx/saves";
 
 constexpr std::time_t kYear2000 = 946684800;
 
@@ -74,8 +74,10 @@ SaveCards& save_cards() {
 }
 
 std::string SaveCards::folder(int card) {
-    return card > 0 ? std::string(kSaves) + "/card" + std::to_string(card + 1) : std::string(kSaves);
+    return card > 0 ? g_saves + "/card" + std::to_string(card + 1) : g_saves;
 }
+
+void SaveCards::set_base(const std::string& saves) { g_saves = saves; }
 
 void SaveCards::scan() {
     for (int i = 0; i < kMaxCards; i++) {

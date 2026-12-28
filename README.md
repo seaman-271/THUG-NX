@@ -28,6 +28,9 @@ in Ryujinx. [docs/STATUS.md](docs/STATUS.md) has the details.
 - Create-a-Park holds several times more pieces (about 800 mixed ones, up to 2,480 small ones). Pieces can
   overlap and stand on uneven ground, and delete takes the newest one first
 - Save sizes are shown in KB and MB instead of blocks
+- Story mode saves by itself after goals, between chapters and when you leave a level (can be turned off).
+  "Save Game" overwrites your save in one press; "Save As New" makes another one
+- Names are typed on the Switch keyboard, and every Switch user has their own saves
 - The logos and films at the start can be skipped
 - SMAA, anisotropic filtering, 1080p in handheld, and custom textures (`.dds` or `.png` files with Dolphin's
   names)
@@ -64,7 +67,8 @@ Put `thug-nx.nro` and your disc image (`.iso` or `.rvz`, any name) in `switch/th
 while opening a game to get the homebrew menu, then start the port. Starting it from the album doesn't give
 it enough memory.
 
-Saves are `.gci` files in `switch/thug-nx/saves`. If something breaks, open an issue and attach
+Saves are `.gci` files in `switch/thug-nx/saves`. The first user keeps that folder, others get their own
+`user-…` folder in it. If something breaks, open an issue and attach
 `switch/thug-nx/logs/game.log`.
 
 ## Controls

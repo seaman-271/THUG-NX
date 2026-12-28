@@ -86,7 +86,10 @@ class Rumble {
 public:
     explicit Rumble(HidNpadIdType id) : id_(id) {}
 
-    void set(const PadState& pad, bool on) {
+    // shake: rt::pad_shake
+    void set(const PadState& pad, bool on, uint16_t shake) {
+        if (on && !shake) shake = 70 << 8;
+        if (!on) shake = 0;
         const HidNpadIdType id = padIsHandheld(&pad) ? HidNpadIdType_Handheld : id_;
         const u32 styles = padGetStyleSet(&pad);
         u32 style = 0;
@@ -98,7 +101,7 @@ public:
                     break;
                 }
         if (style != style_ || id != used_) {  // another controller
-            send(false);
+            send(0);
             style_ = style, used_ = id, count_ = 0;
             const s32 motors = style == HidNpadStyleTag_NpadJoyLeft || style == HidNpadStyleTag_NpadJoyRight ? 1 : 2;
             if (style) {
@@ -107,15 +110,17 @@ public:
                 fepor::rt::log_printf("rumble: controller %d, kind %x, %d motors (%x)\n", int(id_) + 1, style, int(count_), r);
             }
         }
-        if (on != on_) send(on);
+        if (shake != shake_) send(shake);
     }
 
 private:
-    void send(bool on) {
-        on_ = on;
+    // The small motor is the fine buzz of the high band, the large one the push of the low band.
+    void send(uint16_t shake) {
+        shake_ = shake;
         if (!count_) return;
         // Amplitude 0 stops; the frequencies are the resonances of the motors.
-        const HidVibrationValue v{on ? .45f : 0.f, 160.f, on ? .35f : 0.f, 320.f};
+        const float small = float(shake & 0xFF) / 100, large = float(shake >> 8) / 100;
+        const HidVibrationValue v{large * (.15f + .45f * large), 160.f - 40.f * large, std::min(small * .4f + large * .12f, .45f), 320.f};
         const HidVibrationValue both[2] = {v, v};
         const Result r = hidSendVibrationValues(motors_, both, count_);
         if (R_FAILED(r) && !std::exchange(told_, true)) fepor::rt::log_printf("rumble: not sent (%x)\n", r);
@@ -125,7 +130,8 @@ private:
     u32 style_ = 0;
     HidVibrationDeviceHandle motors_[2]{};
     s32 count_ = 0;
-    bool on_ = false, told_ = false;
+    uint16_t shake_ = 0;
+    bool told_ = false;
 };
 
 struct Player {
@@ -194,7 +200,7 @@ struct Input::Impl {
     std::thread thread;
 
     void run() {
-        fepor::rt::pin_thread("input", 1, -1);
+        fepor::rt::pin_thread("input", 2, 0x2B);
         padConfigureInput(fepor::rt::kPads, HidNpadStyleSet_NpadStandard);
         Player first(HidNpadIdType_No1), second(HidNpadIdType_No2);
         padInitializeDefault(&first.pad);  // No. 1 and the console itself
@@ -204,6 +210,7 @@ struct Input::Impl {
         while (running.load(std::memory_order_relaxed)) {
             padUpdate(&first.pad);
             padUpdate(&second.pad);
+            fepor::rt::pro_controller.store(!padIsHandheld(&first.pad) && padGetStyleSet(&first.pad) & HidNpadStyleTag_NpadFullKey, std::memory_order_relaxed);
             const u64 rawButtons = padGetButtons(&first.pad);
             first.suppress &= rawButtons;
             u64 b = rawButtons & ~first.suppress;
@@ -256,25 +263,31 @@ struct Input::Impl {
                 else menu_action(dy, dx, pressed & HidNpadButton_A);
                 if (!ms.open.load()) first.suppress = rawButtons;  // the menu closed itself
             }
-            const bool menu_open = was || closed || ms.open.load();
+            const bool typing = fepor::rt::keyboard_open.load(std::memory_order_relaxed);
+            if (typing) first.suppress = second.suppress = ~0ull;  // until let go
+            const bool menu_open = was || closed || typing || ms.open.load();
 
+            fepor::rt::autosave.store(ms.autosave.load(std::memory_order_relaxed), std::memory_order_relaxed);
             fepor::rt::skip_films.store(ms.films.load(std::memory_order_relaxed), std::memory_order_relaxed);
             first.send(0, first.game_pad(b, tick, menu_open), true, play_buttons(menu_open ? 0 : b, first.chord));
 
             // The second controller: the same buttons, but the settings and the reset are the first one's.
             const bool there = padIsConnected(&second.pad);
-            const u64 b2 = there ? padGetButtons(&second.pad) : 0;
+            second.suppress &= there ? padGetButtons(&second.pad) : 0;
+            const u64 b2 = there ? padGetButtons(&second.pad) & ~second.suppress : 0;
             if (b2 & ~second.prev_buttons & HidNpadButton_Minus && !menu_open) fepor::rt::camera_button[1] = true;
             second.prev_buttons = b2;
             const bool still = menu_open || !there;
             second.send(1, second.game_pad(b2, tick, still), there, play_buttons(still ? 0 : b2, second.chord));
 
-            first.rumble.set(first.pad, !menu_open && fepor::rt::pad_motor[0].load(std::memory_order_relaxed));
-            second.rumble.set(second.pad, !menu_open && fepor::rt::pad_motor[1].load(std::memory_order_relaxed));
-            svcSleepThread(2'000'000LL);  // 500 samples per second (2 ms)
+            first.rumble.set(first.pad, !menu_open && fepor::rt::pad_motor[0].load(std::memory_order_relaxed),
+                             fepor::rt::pad_shake[0].load(std::memory_order_relaxed));
+            second.rumble.set(second.pad, !menu_open && fepor::rt::pad_motor[1].load(std::memory_order_relaxed),
+                              fepor::rt::pad_shake[1].load(std::memory_order_relaxed));
+            svcSleepThread(4'000'000LL);  // 250 samples per second
         }
-        first.rumble.set(first.pad, false);
-        second.rumble.set(second.pad, false);
+        first.rumble.set(first.pad, false, 0);
+        second.rumble.set(second.pad, false, 0);
     }
 };
 

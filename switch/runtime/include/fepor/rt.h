@@ -345,6 +345,21 @@ constexpr int kPads = 2;  // controllers
 constexpr uint32_t kPlayPadFromGame = 1u << 30;  // not known: make them from the GameCube buttons
 extern std::atomic<uint32_t> play_pad[kPads];
 extern std::atomic<uint64_t> level_start;  // tests: the frame a level started, 0 before (si.cpp)
+extern std::atomic<int> autosave;  // 1: the story saves itself
+extern std::atomic<uint16_t> pad_shake[kPads];  // percent of the motors: low byte the small one, high byte the large one
+/// The console's keyboard. ask() shows it and returns at once; false: there is none. It then calls keyboard_answer().
+struct KeyboardAsk {
+    std::string title, text;  // Latin-1
+    int min = 0, max = 20;
+    bool plain = false;  // letters, digits and . - & ?
+};
+extern bool (*keyboard_ask)(const KeyboardAsk&);
+extern std::atomic<bool> keyboard_open;
+void keyboard_answer(bool accepted, std::string text);
+// A complete picture of 640x448 (ARGB) that the game drew pixel by pixel, before it is shown. May be null.
+extern void (*picture_drawn)(uint32_t* argb);
+extern std::atomic<bool> loading;  // a loading picture is up, and nothing is played
+extern std::atomic<bool> pro_controller;  // the first player holds one, not Joy-Cons
 extern std::atomic<int> skip_films;  // at the start: 0 shows all films, 1 skips the logos, 2 the intro too
 extern std::atomic<uint32_t> script_shoulders[kPads];  // tests: kPlayL2 and kPlayR2 from a button script
 extern std::atomic<bool> camera_button[kPads];  // the next angle of the camera
@@ -399,7 +414,9 @@ public:
 };
 
 // Wait until every change to the memory card is in its file (exit and fatal paths).
-void card_flush();
+bool card_flush();  // false: it could not be written
+enum class CardState { Idle, Busy, Failed };
+CardState card_state();  // of the writing to its file
 /// profile_ns() time of the game's last access to a memory card, 0: none yet.
 uint64_t card_last_used();
 
@@ -466,6 +483,7 @@ public:
     void drain_audio(const uint8_t* ram, AudioSink* sink);
     bool audio_due() const;  // an audio interrupt waits for the game
     bool interrupt_pending() const;
+    uint8_t* aram(uint32_t at, uint32_t size);  // null when it is not all there
     uint32_t read(uint32_t off, uint32_t size);
     void write(uint32_t off, uint32_t value, uint32_t size, uint8_t* ram);
     struct Impl;
@@ -495,6 +513,7 @@ public:
     bool gx_decoded(uint32_t ticket);
     bool gx_held() const;  // stands at a breakpoint of the game
     bool disc_loading() const;
+    uint8_t* aram(uint32_t at, uint32_t size);
     bool disc_busy() const;
     void reset();  // power-on register state; keeps the card, controller, disc and sinks
     void insert_card(int slot, MemCard card);
@@ -523,6 +542,8 @@ struct Machine {
     Machine();
     ~Machine();
     uint64_t timebase() const;
+    uint64_t time_offset = 0;  // of the time base: the date, set by set_date()
+    void set_date(uint64_t seconds_since_2000) { time_offset = seconds_since_2000 * 40'500'000u; }
     uint32_t read_u32(uint32_t ea) const;
     void write_u32(uint32_t ea, uint32_t v);
     void write_bytes(uint32_t ea, const uint8_t* data, size_t len);

@@ -274,13 +274,15 @@ struct MemCard::Impl {
     }
 
     // Wait until everything changed so far is in the file (or a write failed).
-    void flush() {
+    bool flush() {
         std::unique_lock<std::mutex> lk(mu);
-        if (!writer.joinable()) return;
+        if (!writer.joinable()) return true;
         urgent = true;
+        failed = false;  // of an earlier write, which is tried again
         cv.notify_all();
-        idle_cv.wait_for(lk, std::chrono::seconds(5), [&] { return (dirty_count == 0 && !writing) || failed; });
+        const bool done = idle_cv.wait_for(lk, std::chrono::seconds(5), [&] { return (dirty_count == 0 && !writing) || failed; });
         urgent = false;
+        return done && !failed;
     }
 
     void writer_loop() {
@@ -308,7 +310,7 @@ struct MemCard::Impl {
                 failed = true;
                 idle_cv.notify_all();
                 if (stop) return;
-                cv.wait_for(lk, std::chrono::seconds(1), [&] { return stop; });
+                cv.wait_for(lk, std::chrono::seconds(1), [&] { return stop || urgent; });
                 if (stop) return;
                 continue;
             }
@@ -562,8 +564,16 @@ bool MemCard::create_blank(size_t mbit, std::string* err) {
     return true;
 }
 
-void card_flush() {
-    if (MemCard::Impl* im = MemCard::Impl::current.load()) im->flush();
+bool card_flush() {
+    if (MemCard::Impl* im = MemCard::Impl::current.load()) return im->flush();
+    return true;
+}
+
+CardState card_state() {
+    MemCard::Impl* im = MemCard::Impl::current.load();
+    if (!im) return CardState::Idle;
+    std::lock_guard<std::mutex> lk(im->mu);
+    return im->failed ? CardState::Failed : im->dirty_count || im->writing ? CardState::Busy : CardState::Idle;
 }
 
 bool MemCard::valid() const { return impl_ && !impl_->data.empty(); }

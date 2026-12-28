@@ -143,7 +143,7 @@ struct Dsp::Impl {
         return on;
     }
     void work() {
-        pin_thread("sound mixer", 1, 0x2D);  // before the GX decoder on its core
+        pin_thread("sound mixer", 2, 0x2B);  // before the renderer: the GX decoder needs core 1 for itself
         std::unique_lock lock(job_lock);
         for (;;) {
             job_change.wait(lock, [&] { return stop || job.load(std::memory_order_relaxed) == kQueued; });
@@ -255,6 +255,11 @@ void Dsp::Impl::aram_dma(uint8_t* ram, size_t ram_len) {
     raw_write(AR_DMA_CNT, 0, 4);
     control |= CR_ARINT;
     intr_soon();
+}
+
+uint8_t* Dsp::aram(uint32_t at, uint32_t size) {
+    std::vector<uint8_t>& a = impl_->aram;
+    return at <= a.size() && size <= a.size() - at ? a.data() + at : nullptr;
 }
 
 Dsp::Dsp() : impl_(std::make_unique<Impl>()) {}

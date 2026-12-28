@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -23,6 +24,7 @@
 
 #include "fepor/port_hooks.h"
 #include "fepor/rt.h"
+#include "port_scripts.h"
 
 namespace fepor::rt {
 bool wide_picture() {
@@ -77,8 +79,18 @@ HOOK(801df950, write_park)
 HOOK(801dfe40, read_park)
 HOOK(801dcd2c, can_place)
 HOOK(801e4644, place_at_cursor)
+HOOK(8012fbb0, save_to_card)
+HOOK(801301e0, load_from_card)
+HOOK(80130100, sections_to_load)
+HOOK(8011f320, port_command)
+HOOK(800e6e94, pause_music)
+HOOK(800e6f38, pause_streams)
+HOOK(8000bfd4, shake_pad)
 HOOK(801e473c, erase_at_cursor)
 HOOK(801db708, erase_pieces)
+HOOK(80014c28, find_console)
+HOOK(8004c604, show_loading)
+HOOK(8004c69c, hide_loading)
 void f_800096d4(fepor::Context& __restrict);
 void f_80009704(fepor::Context& __restrict);
 void f_8000a324(fepor::Context& __restrict);
@@ -96,11 +108,21 @@ void f_8010a518(fepor::Context& __restrict);
 void f_8007d5c0(fepor::Context& __restrict);
 void f_800bdb2c(fepor::Context& __restrict);
 void f_800ee598(fepor::Context& __restrict);
+void f_800f1354(fepor::Context& __restrict);
+void f_800f18a8(fepor::Context& __restrict);
+void f_800f1ba8(fepor::Context& __restrict);
 
 namespace fepor::rt {
 std::atomic<uint32_t> play_pad[kPads]{kPlayPadFromGame, kPlayPadFromGame};
 std::atomic<bool> camera_button[kPads]{};
 std::atomic<int> skip_films{1};
+void (*picture_drawn)(uint32_t*) = nullptr;
+std::atomic<bool> pro_controller{false};
+std::atomic<bool> loading{true};  // from the start to the first menu
+std::atomic<int> autosave{1};
+std::atomic<uint16_t> pad_shake[kPads]{};
+bool (*keyboard_ask)(const KeyboardAsk&) = nullptr;
+std::atomic<bool> keyboard_open{false};
 std::atomic<uint32_t> script_shoulders[kPads]{};
 }  // namespace fepor::rt
 
@@ -121,7 +143,7 @@ void put(Context& c, uint32_t ea, uint32_t v) {
 float getf(Context& c, uint32_t ea) { return std::bit_cast<float>(get(c, ea)); }
 void putf(Context& c, uint32_t ea, float v) { put(c, ea, std::bit_cast<uint32_t>(v)); }
 
-/// The checksum that stands for a name in scripts.
+/// The checksum that stands for a name in scripts (lower case).
 constexpr uint32_t name_of(const char* text) {
     uint32_t crc = ~0u;
     for (; *text; text++) {
@@ -130,6 +152,14 @@ constexpr uint32_t name_of(const char* text) {
     }
     return crc;
 }
+
+/// The arguments of a function, for a hook that calls others before the original.
+struct Arguments {
+    Context& c;
+    uint32_t r[8];
+    explicit Arguments(Context& ctx) : c(ctx) { std::copy_n(&c.r[3], 8, r); }
+    void restore() const { std::copy_n(r, 8, &c.r[3]); }
+};
 
 /// Room for the arguments of a function, below the stack of its caller.
 struct Scratch {
@@ -365,7 +395,7 @@ uint8_t* next_token(uint8_t* p) {
 
 /// A text in a script: n bytes with the zero at the end. The new words are never longer; zeros fill the rest.
 void this_console(char* text, uint32_t n) {
-    constexpr const char* kWords[][2] = {{"nintendo gamecube", "Nintendo Switch"}, {"memory card", "microSD"}};
+    constexpr const char* kWords[][2] = {{"nintendo gamecube", "Nintendo Switch"}, {"memory card", "microSD"}, {" in slot a", ""}};
     const char* const end = std::find((const char*)text, (const char*)text + n, '\0');
     std::string t((const char*)text, end), low = t;
     for (char& l : low) l = char(std::tolower((unsigned char)l));
@@ -374,10 +404,185 @@ void this_console(char* text, uint32_t n) {
             t.replace(i, std::strlen(was), now);
             low.replace(i, std::strlen(was), now);
         }
+    // "Saving data. Do not touch the ..., or the POWER Button.": the title says it already.
+    if (const size_t i = low.find(" do not touch the"); i != std::string::npos && low.find("power button.", i) != std::string::npos)
+        t.resize(t.find('%') < i ? i : 0);
     if (t.size() < size_t(end - text)) {
         std::memset(text, 0, n);
         std::memcpy(text, t.data(), t.size());
     }
+}
+
+/// Messages about saves stay for 20 frames and then until 3 seconds are over, on every screen. Here they go as
+/// soon as the work is done: save_to_card() waits for it. p: a whole number in a script.
+void shorter_wait(uint8_t* p, uint32_t script) {
+    constexpr struct { uint32_t script; int32_t was, now; } kWaits[] = {
+        {name_of("mem_card_message_pause"), 3, 0}, {name_of("create_dialog_box_with_wait"), 20, 6}};
+    int32_t n;
+    std::memcpy(&n, p + 1, 4);
+    for (const auto& w : kWaits)
+        if (w.script == script && w.was == n) std::memcpy(p + 1, &w.now, 4);
+}
+
+// ---- Parameters of script commands: r3 is a structure of them ----
+
+uint32_t param_number(Context& c, uint32_t params, uint32_t name, uint32_t otherwise, void (*read)(Context&) = f_800f1354) {
+    Scratch s(c, 32);
+    put(c, s.at, otherwise);
+    c.r[3] = params, c.r[4] = name, c.r[5] = s.at, c.r[6] = 0;
+    read(c);
+    return get(c, s.at);
+}
+std::string param_text(Context& c, uint32_t params, uint32_t name) {
+    const uint32_t text = param_number(c, params, name, 0, f_800f1cfc);
+    return text ? (const char*)at(c, text) : "";
+}
+bool param_flag(Context& c, uint32_t params, uint32_t name) {
+    Scratch s(c, 32);
+    c.r[3] = params, c.r[4] = name;
+    f_800f1ba8(c);
+    return c.r[3] != 0;
+}
+void put_text(Context& c, uint32_t params, uint32_t name, const std::string& text) {
+    Scratch s(c, uint32_t(text.size()) + 32);
+    std::memcpy(at(c, s.at), text.c_str(), text.size() + 1);
+    c.r[3] = params, c.r[4] = name, c.r[5] = s.at;
+    f_800f0774_exact(c);
+}
+
+// ---- Saves: the file that the story belongs to ----
+
+constexpr uint32_t kStory = name_of("optionsandpros");
+struct {
+    std::string file;               // the name in the game's list; empty: none yet
+    bool all = true;                // loading takes everything from a file, not only its skater
+    bool next = false, now = false;  // the next list of files is skipped; it was
+    bool automatic = false;         // the autosave is running
+} g_story;
+
+// SaveToMemoryCard of the scripts. True only when the file is really on the microSD card; the autosave does
+// not wait, its script asks later.
+void save_to_card(Context& c) {
+    const Arguments all(c);
+    const uint32_t params = c.r[3], type = param_number(c, params, name_of("type"), 0, f_800f18a8);
+    const std::string file = param_text(c, params, name_of("name"));
+    const auto start = std::chrono::steady_clock::now();
+    all.restore();
+    f_8012fbb0_exact(c);
+    const auto done = std::chrono::steady_clock::now();
+    const bool good = c.r[3] && (g_story.automatic || rt::card_flush());
+    if (good && type == kStory) g_story.file = file;
+    const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+    rt::log_printf("save: %s%s, %.0f ms in the game, %.0f ms to the file\n", g_story.automatic ? "auto, " : "", good ? "good" : "failed",
+                   ms(done - start), ms(std::chrono::steady_clock::now() - done));
+    c.r[3] = good;
+}
+void load_from_card(Context& c) {
+    const Arguments all(c);
+    const uint32_t params = c.r[3], type = param_number(c, params, name_of("type"), 0, f_800f18a8);
+    const std::string file = param_text(c, params, name_of("name"));
+    all.restore();
+    f_801301e0_exact(c);
+    if (c.r[3] && type == kStory && g_story.all) g_story.file = file;
+}
+void sections_to_load(Context& c) {
+    const Arguments all(c);
+    const uint32_t params = c.r[3];
+    g_story.all = param_flag(c, params, name_of("all"));
+    all.restore();
+    f_80130100_exact(c);
+}
+// Music and voices go on during an autosave.
+void pause_music(Context& c) {
+    if (!g_story.automatic) f_800e6e94_exact(c);
+}
+void pause_streams(Context& c) {
+    if (!g_story.automatic) f_800e6f38_exact(c);
+}
+
+// ---- The keyboard of the console ----
+
+struct {
+    std::mutex mutex;
+    bool accepted = false;
+    std::string text;
+} g_typed;
+
+// A command for the port's scripts (scripts/port.qs). r3: its parameters, r4: the script that runs it, with
+// its own parameters at +18.
+void port_command(Context& c) {
+    const uint32_t params = c.r[3], script = get(c, c.r[4] + 0x18);
+    const auto is = [&](const char* name) { return param_flag(c, params, name_of(name)); };
+    bool yes = true;
+    if (is("quick_next")) {
+        g_story.next = !g_story.file.empty(), g_story.now = false;
+    } else if (is("quick_now")) {
+        yes = g_story.now = std::exchange(g_story.next, false) && param_number(c, params, name_of("filetype"), 0, f_800f18a8) == kStory;
+        if (yes) put_text(c, script, name_of("quick_name"), g_story.file);
+    } else if (is("quick_off")) {
+        g_story.next = g_story.now = false;
+    } else if (is("quick_done")) {
+        yes = std::exchange(g_story.now, false);
+    } else if (is("has_file")) {
+        yes = !g_story.file.empty();
+        if (yes) put_text(c, script, name_of("quick_name"), g_story.file);
+    } else if (is("forget")) {
+        g_story.file.clear();
+    } else if (is("autosave_on")) {
+        yes = rt::autosave.load(std::memory_order_relaxed) != 0;
+    } else if (is("autosave_begin") || is("autosave_end")) {
+        g_story.automatic = is("autosave_begin");
+    } else if (is("card_busy")) {
+        yes = rt::card_state() == rt::CardState::Busy;
+    } else if (is("card_failed")) {
+        yes = rt::card_state() == rt::CardState::Failed;
+    } else if (is("keyboard_open")) {
+        rt::KeyboardAsk ask;
+        ask.title = param_text(c, params, name_of("title"));
+        ask.text = param_text(c, params, name_of("text"));
+        ask.min = int(param_number(c, params, name_of("min_length"), 0));
+        ask.max = int(param_number(c, params, name_of("max_length"), 20));
+        ask.plain = is("plain");
+        rt::keyboard_open = true;
+        yes = rt::keyboard_ask && rt::keyboard_ask(ask);
+        if (!yes) rt::keyboard_open = false;
+    } else if (is("keyboard_closed")) {
+        yes = !rt::keyboard_open.load();
+    } else if (is("keyboard_text") || is("keyboard_cancelled")) {
+        const std::lock_guard<std::mutex> lock(g_typed.mutex);
+        yes = g_typed.accepted == is("keyboard_text");
+        if (yes && g_typed.accepted) put_text(c, script, name_of("typed"), g_typed.text);
+    }
+    c.r[3] = yes;
+}
+
+// ---- Rumble ----
+
+// r3: a controller, r4: 0 the small motor or 1 the large one, r5: percent. The GameCube only had on and off.
+void shake_pad(Context& c) {
+    const uint32_t port = get(c, c.r[3] + 0x10), motor = c.r[4], percent = std::min(c.r[5], 100u);
+    if (port < uint32_t(rt::kPads) && motor < 2) {
+        const uint16_t old = rt::pad_shake[port].load(std::memory_order_relaxed);
+        rt::pad_shake[port].store(motor ? uint16_t((old & 0xFF) | percent << 8) : uint16_t((old & 0xFF00) | percent),
+                                  std::memory_order_relaxed);
+    }
+    f_8000bfd4_exact(c);
+}
+
+/// Scripts that the port's own ones stand in for (scripts/port.qs): "x" of the game becomes "port_x".
+void rename_script(uint8_t* p) {
+    constexpr struct { uint32_t from, to; } kNames[] = {
+#define RENAME(name) {name_of(#name), name_of("port_" #name)}
+        RENAME(launch_pause_menu_save_game_sequence), RENAME(launch_options_menu_save_game_sequence),
+        RENAME(launch_beat_goal_save_game_sequence), RENAME(retry_launch_pause_menu_save_game_sequence),
+        RENAME(retry_launch_options_menu_save_game_sequence), RENAME(retry_launch_beat_goal_save_game_sequence),
+        RENAME(launch_files_menu), RENAME(mcmess_overwritesuccessful), RENAME(make_sprite_menu_item), RENAME(reset_career),
+        RENAME(goal_cam_anim_post_success), RENAME(change_level), RENAME(goal_want_to_save), RENAME(create_onscreen_keyboard)};
+#undef RENAME
+    uint32_t name;
+    std::memcpy(&name, p + 1, 4);
+    for (const auto& k : kNames)
+        if (k.from == name) std::memcpy(p + 1, &k.to, 4);
 }
 
 // r3: the name of a script file, r4: its tokens. The scripts for 4:3 and for black bars become the one for
@@ -390,9 +595,15 @@ void load_script(Context& c) {
     }();
     if ((c.r[4] >> 28) == 8) {
         uint8_t before = 0;
+        uint32_t script = 0;  // the one that the token is in
         uint8_t* line = at(c, c.r[4]);
         bool drop = false;
         for (uint8_t *p = line, *next; (next = next_token(p)); before = *p, p = next) {
+            if (before == 0x23 && *p == 0x16) {
+                std::memcpy(&script, p + 1, 4);
+                rename_script(p);
+            }
+            if (*p == 0x17) shorter_wait(p, script);
             if (*p == 0x01 || *p == 0x02) {  // the end of a line
                 // It runs an empty script. An "else" without anything in it would hang the game.
                 constexpr uint32_t kNothing = name_of("nullscript");
@@ -408,6 +619,16 @@ void load_script(Context& c) {
             }
         }
     }
+    const uint32_t file = c.r[3], check = c.r[5], names = c.r[6];
+    const bool saves = (file >> 28) == 8 && std::strstr((const char*)at(c, file), "memcard.qb");
+    f_800f71ac_exact(c);
+    if (!saves) return;
+    g_story = {};  // the game starts
+    Scratch s(c, sizeof kPortScripts + 64);
+    constexpr char kFile[] = "scripts\\port.qb";
+    std::memcpy(at(c, s.at), kFile, sizeof kFile);
+    std::memcpy(at(c, s.at + 32), kPortScripts, sizeof kPortScripts);
+    c.r[3] = s.at, c.r[4] = s.at + 32, c.r[5] = check, c.r[6] = names;
     f_800f71ac_exact(c);
 }
 
@@ -764,6 +985,31 @@ void start_screen(Context& c) {
     f_8005a5a0_exact(c);
 }
 
+// The game takes a console with more than 24 MB for one of its developers, and shows their menus and unlocks all
+// levels. This one has 32, for the parks.
+void find_console(Context& c) {
+    f_80014c28_exact(c);
+#ifndef __SWITCH__
+    static const bool developer = std::getenv("FEPOR_DEVELOPER") != nullptr;  // for the tests
+    if (developer) return;
+#endif
+    put(c, 0x8040508Cu, 1);
+}
+
+// The console runs its processor faster while a loading picture is up (runtime_main.cpp).
+std::chrono::steady_clock::time_point loading_since = std::chrono::steady_clock::now();
+void show_loading(Context& c) {
+    if (!rt::loading.load(std::memory_order_relaxed)) loading_since = std::chrono::steady_clock::now();
+    rt::loading.store(true, std::memory_order_relaxed);
+    f_8004c604_exact(c);
+}
+void hide_loading(Context& c) {
+    f_8004c69c_exact(c);
+    if (rt::loading.load(std::memory_order_relaxed))
+        rt::log_printf("loading: %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - loading_since).count());
+    rt::loading.store(false, std::memory_order_relaxed);
+}
+
 // PlayMovie of the scripts. Those of the start are skipped once each: the menu can still show them.
 void play_film(Context& c) {
 #ifndef __SWITCH__
@@ -811,7 +1057,9 @@ void play_film(Context& c) {
         return;
     }
     rt::log_printf("film: %s\n", name.c_str());
+    const bool was_loading = rt::loading.exchange(false, std::memory_order_relaxed);
     f_80115b78_exact(c);
+    if (was_loading) rt::loading.store(true, std::memory_order_relaxed);
 }
 
 // r3: the manager (its next level is at 3ac), r4: the name of the level, a checksum.
@@ -940,12 +1188,23 @@ void measure_text(Context& c) {
 struct Place {
     float towards = 320;
     bool keep = false;
+    bool over = false;  // not drawn any more
     bool own = false;  // sprites: towards their own middle, for marks on something as wide as the screen
     uint32_t element = 0;
 };
 std::unordered_map<uint32_t, Place> places;  // by address of the text or sprite
 bool narrow = false;
 float narrow_towards = 0;
+
+/// "Saving...": two seconds. Cutscenes stop the script that takes it away.
+bool corner_over(uint32_t element) {
+    static uint32_t shown = 0;
+    static uint64_t since = 0, last = 0;
+    const uint64_t now = rt::g_stats.game_frames;
+    if (element != shown || now - last > 5) shown = element, since = now;
+    last = now;
+    return now - since > 120;
+}
 
 /// Goes through the screen elements: next sibling at 60, first child at 54, name at 18, place at 8C, width at 150.
 void find_places(Context& c, uint32_t first, Place place, int depth, float left, int& most) {
@@ -968,6 +1227,7 @@ void find_places(Context& c, uint32_t first, Place place, int depth, float left,
         case name_of("cash_goal_sprite"):
         case name_of("cash_text"):
         case name_of("goal_points_text"): here.towards = 640; break;
+        case name_of("port_corner"): here.over = corner_over(e); break;
         case name_of("level_select_map_anchor"):  // the map of the world, with a mark on the city
         case name_of("black_bg"):
         case name_of("blue_bg"):
@@ -1046,6 +1306,10 @@ void draw_text(Context& c) {
 #endif
         if (rt::wide_picture() && text && *at(c, text)) {
             const Place place = place_of(c, it);
+            if (place.over) {
+                put(c, it + 0x14, text);
+                return;
+            }
             narrow = !place.keep;
             narrow_towards = hidden_side(getf(c, it + 0x18), getf(c, it + 0x18) + 40, place.towards);
         }
@@ -1099,3 +1363,11 @@ void draw_sprite(Context& c) {
     narrow = false;
 }
 }  // namespace
+
+void fepor::rt::keyboard_answer(bool accepted, std::string text) {
+    {
+        const std::lock_guard<std::mutex> lock(g_typed.mutex);
+        g_typed.accepted = accepted, g_typed.text = std::move(text);
+    }
+    keyboard_open = false;
+}

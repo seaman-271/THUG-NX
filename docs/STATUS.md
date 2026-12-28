@@ -97,7 +97,7 @@ Never publish: `out/`, `build/`, `ryu/`, `run/` (generated code and game data).
   `find_places()` walks the script elements once per frame and picks the point by name: menus 320, score box left, cash and goals right,
   full-width rows stay. New oddities on a screen: `FEPOR_2D_LOG=60` + `tools/names2d.py LOG FRAME QBDIR` lists every piece with its names.
 - "Screen Mode" is out of the options: `load_script` turns that line into a call of `nullscript` (an empty `else` hangs the game).
-- Words: `this_console()` turns "Nintendo GameCube" into "Nintendo Switch" and "Memory Card" into "microSD", in scripts and the program's messages.
+- Words: `this_console()` turns "Nintendo GameCube" into "Nintendo Switch" and "Memory Card" into "microSD" and drops "in Slot A", in scripts and the program's messages.
 - Films: this game draws them with 6 TEV stages (not 5), all are 4:3 without bars of their own. `correct_viewport` enlarges them evenly to
   the full width; 1/8 is cut at the top and bottom. `FEPOR_FILMS=bird,dc` plays films on the PC.
 - Speed: sound is mixed on core 1 (`Dsp::Impl::work`, `FEPOR_AX_THREAD=0/1`); the game's bit-by-bit sqrtf (593 calls in the code) is one instruction.
@@ -116,3 +116,38 @@ Never publish: `out/`, `build/`, `ryu/`, `run/` (generated code and game data).
 - Tests: `FEPOR_PARK_FILL=n` fills a park (`FEPOR_PARK_SMALL=1`: only 1x1 pieces; `FEPOR_PARK_LOG=1`: a line per frame) and logs a checksum,
   the same after saving and loading. Main menu to Create-a-Park: 5 times down. Rebuilding a full park takes 70 ms per piece on the PC.
 - Checked on the PC and in Ryujinx, not on the console.
+
+## Faster saving (28 Dec)
+
+- The time went into the scripts, not the card: each message stayed 20 frames and then until 3 seconds were over. `shorter_wait()` in
+  `load_script` changes `mem_card_message_pause` 3 -> 0 seconds and `create_dialog_box_with_wait` 20 -> 6 frames.
+- `save_to_card()` (SaveToMemoryCard, 8012fbb0) waits for the .gci to be written (at most 5 s) and returns false if that failed, so the game
+  shows "Save failed!". Before, it said "Save Successful" while the write was still waiting in the background.
+- PC, in game frames: save 160 -> 35, save list 100 -> 20, load 60 -> 25. Checked: new save, overwrite, reload, 1,934-piece park, folder that
+  cannot be written; new save in Ryujinx. Not measured on a real Switch: the game thread stands still during the write there.
+
+## Round of 28 Dec, native feel
+
+- The bigger parks round had a side effect: with 32 MiB the game takes the console for a developer's (free arena over 24 MB, `f_80014c28`):
+  debug menus, all levels open, no intro films, no bedroom at the start. `find_console` in thug.cpp sets it back. `FEPOR_DEVELOPER=1` on the PC keeps it.
+- Scripts of our own: `switch/runtime/scripts/port.qs`, compiled by `tools/qbc.py` into `port_scripts.h`. `load_script` renames the game's
+  script `x` to `port_x` where we define `x`. `LaunchScriptDebugger` is the bridge to C++ (`port_command`).
+- Autosave (story): after goals, between chapters, when a level is left; not inside a chain of lessons. It needs a story that was saved or
+  loaded once. Corner text only. Setting in the Saves tab. "Save Game" overwrites the known file at once, "Save As New" asks for a name.
+- Every row of the pause menu needs its icon child, else the cursor's script jumps to nowhere (80044644).
+- Names: `keyboard.cpp` (system keyboard, own thread). PC: `FEPOR_KEYBOARD=text`, empty = cancel.
+- Users: `users.cpp`. The first user keeps `saves/` (`owner.txt`), others get `saves/user-<id>`.
+- Loading pictures with a GameCube pad are recognised by hash and drawn anew (`loading_art.cpp`, `tools/bake_art.py`): Joy-Con or Pro. `FEPOR_PRO=1`.
+- Card interrupts come at once: the game stands still 23 ms instead of 141 for a save (PC); 138 ms in Ryujinx.
+- Loading, native.cpp: every script is packed again when loaded (`pack`), script names were searched one by one (`find_name`), audio memory
+  was copied 16 KB at a time with waiting. `FEPOR_LOAD_CHECK=1` unpacks and compares: 4,500 scripts right, 0.01% larger than the game's.
+  PC, one run each: first load 1.56 -> 1.21 s, second 0.49 -> 0.47 s.
+- `loading_speed()` in runtime_main.cpp: CPU boost while `rt::loading`; it ends with the picture, at a film, or at a frame of over 300 draws.
+  Ryujinx answers 4b59 (it reports no system version), so the boost itself has never run.
+- Sound mixer and input thread moved from core 1 to core 2 (above the renderer): the GX decoder has core 1 nearly alone. Not measured.
+- The compiler profile is from before the last rounds.
+- NOT checked on a console: all of this, above all the keyboard's answer, choosing a user, rumble strengths, boost, threads.
+- The black loading picture that came up now and then (1 PC run of 3): at a GX breakpoint the CPU-written picture overtook older commands,
+  which then drew over it. Such pictures now go through the command queue (`gx_slot_pokes` in hw.cpp).
+- Corner texts: never destroy one while its script runs (crash). `corner_over()` stops drawing "Saving..." after 2 s, cutscenes freeze its
+  script. "Autosave failed" comes after the next level has loaded (`NotSessionSpecific`). Checked with a read-only card, both ways.

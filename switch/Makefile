@@ -195,7 +195,7 @@ RUNTIME_MODULES := native clock trace machine boot disc_copy rvz zstd thug abi s
 GAME_RT_OBJ     := $(addprefix $(BUILD)/game/rt/,$(addsuffix .o,$(RUNTIME_MODULES)))
 GAME_RENDER_OBJ := $(addprefix $(BUILD)/game/render/,$(addsuffix .o, \
                    render_dk render_setup render_shaders render_textures texture_pack png_image render_draw render_sprites render_present render_effects smaa_tables \
-                   render_stats pc_profile render_join sprite_layout mesh_info image_pool frame_queue audio_out input menu button_pictures save_cards in_between glow_run alpha_area saltynx))
+                   render_stats pc_profile render_join sprite_layout mesh_info image_pool frame_queue audio_out input keyboard users loading_art menu button_pictures save_cards in_between glow_run alpha_area saltynx))
 GAME_MAIN_OBJ   := $(BUILD)/game/runtime_main$(if $(TEST),_test).o
 GAME_AOT_OBJ    := $(BUILD)/aot/fp.o
 # The game build links only the original (4:3) generated code set. Calls go

@@ -16,7 +16,7 @@ LIGHT, DARK, EDGE = (238, 238, 242), (44, 44, 52), (24, 24, 30)
 
 
 def font(size):
-    path = sys.argv[1] if len(sys.argv) > 1 else "/usr/share/fonts/noto/NotoSans-Bold.ttf"
+    path = sys.argv[1] if len(sys.argv) > 1 and __name__ == "__main__" else "/usr/share/fonts/noto/NotoSans-Bold.ttf"
     return ImageFont.truetype(path, size * BIG)
 
 
@@ -141,4 +141,5 @@ def main():
     print(len(data), "bytes")
 
 
-main()
+if __name__ == "__main__":
+    main()

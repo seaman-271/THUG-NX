@@ -23,6 +23,7 @@ constexpr uint32_t CR = 0x0C;
 constexpr uint32_t DATA = 0x10;
 
 constexpr uint32_t CSR_EXIINT = 1 << 1;
+constexpr uint32_t CSR_TCINTMASK = 1u << 2;
 constexpr uint32_t CSR_TCINT = 1 << 3;
 constexpr uint32_t CSR_EXTINT = 1 << 11;
 constexpr uint32_t CSR_EXT = 1 << 12;
@@ -148,6 +149,8 @@ struct Exi::Impl {
                         channel.card.set_cs(true);
                     } else if ((old_cs & 1) != 0 && (new_cs & 1) == 0) {
                         channel.card.set_cs(false);
+                        // A save is more than a thousand pages, and the game waits for the interrupt of each.
+                        if (channel.card.interrupt_pending()) intr_soon();
                     }
                 }
                 if (new_cs == 0) {
@@ -165,6 +168,7 @@ struct Exi::Impl {
                     transfer(c, ram);
                     channel.cr &= ~1u;
                     channel.csr |= CSR_TCINT;
+                    if ((channel.csr & CSR_TCINTMASK) && channel.has_card && ((channel.csr >> 7) & 1)) intr_soon();
                 }
                 break;
             default: break;

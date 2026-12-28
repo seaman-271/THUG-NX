@@ -10,9 +10,13 @@
 //
 // PC builds check all of this on live game data: FEPOR_NATIVE_CHECK=<n> runs
 // both versions on every n-th call and compares the whole guest memory.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
+#include <unordered_map>
+#include <vector>
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -22,7 +26,6 @@
 #include <cstdlib>
 #include <map>
 #include <string>
-#include <vector>
 #endif
 
 #include "fepor/port_hooks.h"
@@ -37,7 +40,8 @@ extern "C" void fepor_fifo_write(const void* src, int size);
     X(80203844) X(80203810) X(80203f04) X(80203a08) X(802303a4) \
     X(801f6164) X(801f4ff8) X(801f5334) X(801f6cf4) X(801f477c) \
     X(8024d84c) X(8024d958) X(8024db84) X(80076540) X(80072f34) X(8007805c) \
-    X(800d98f0) X(80076170) X(800762c0) X(80215080)
+    X(800d98f0) X(80076170) X(800762c0) X(80215080) \
+    X(8001a9b8) X(8001aafc) X(8000a8c4) X(800ee63c)
 #define X(a) void f_##a##_exact(fepor::Context& __restrict c);
 NATIVE_LIST(X)
 #undef X
@@ -653,6 +657,163 @@ bool line_hits(Context& c) {
     return true;
 }
 
+// ---- Loading.
+
+// Copies between main memory and the audio memory. The game does them 16 KB at a time and waits for each.
+constexpr uint32_t kCopyDone = 0u - 0x6C3Cu;  // from r13: the last transfer is over
+bool to_audio_memory(Context& c) {  // (where, from, size): whole lines of 32 bytes
+    const uint32_t n = (c.r[5] + 31) & ~31u;
+    const uint8_t* const from = ram(c, c.r[4], n);
+    uint8_t* const to = fepor::rt::machine().hw.aram(c.r[3] & ~31u, n);
+    uint8_t* const done = ram(c, c.r[13] + kCopyDone, 4);
+    if (!from || !to || !done || c.r[5] > (16u << 20)) return false;
+    std::memcpy(to, from, n);
+    p32(done, 1);
+    ticks(c, n / 64);
+    return true;
+}
+bool from_audio_memory(Context& c) {  // (where, from, size)
+    const uint32_t n = c.r[5];
+    if (n > (16u << 20)) return false;
+    uint8_t* const to = ram(c, c.r[3], n);
+    const uint8_t* const from = fepor::rt::machine().hw.aram(c.r[4], n);
+    uint8_t* const done = ram(c, c.r[13] + kCopyDone, 4);
+    if (!to || !from || !done) return false;
+    if (n) {
+        std::memcpy(to, from, n);
+        fepor::memory_written(c.r[3] & 0x3FFFFFFFu, n);
+        p32(done, 1);
+    }
+    ticks(c, n / 64);
+    return true;
+}
+
+// Every script is packed (LZSS, 4 KB back, 3 to 18 bytes) when it is loaded. The game looks for the longest
+// match in a tree; here lists of the places where the same three bytes begin. The packed text is as valid.
+// Returns the packed size. out must have room for size * 9 / 8 + 2 bytes.
+uint32_t pack_script(const uint8_t* in, uint32_t size, uint8_t* out) {
+    constexpr uint32_t kRing = 4096, kStart = 0xFEE, kFar = 4078, kLongest = 18, kSlots = 4096;
+    constexpr int kTries = 128;
+    static int32_t first[kSlots];
+    static int32_t before[kRing];  // of a place: the one before it with the same bytes
+    std::fill(std::begin(first), std::end(first), -1);
+    const auto slot = [&](uint32_t i) { return ((uint32_t(in[i]) << 16 | uint32_t(in[i + 1]) << 8 | in[i + 2]) * 2654435761u) >> 20; };
+    uint32_t n = 0, flags = 0;
+    int items = 8;
+    for (uint32_t i = 0; i < size;) {
+        if (items == 8) out[flags = n++] = 0, items = 0;
+        const uint32_t most = std::min(kLongest, size - i);
+        uint32_t length = 2, place = 0;
+        if (most >= 3) {
+            int tries = kTries;
+            for (int32_t p = first[slot(i)]; p >= 0 && i - uint32_t(p) <= kFar && tries--; p = before[uint32_t(p) % kRing]) {
+                if (in[uint32_t(p) + length] != in[i + length] || std::memcmp(in + p, in + i, 3)) continue;
+                uint32_t k = 3;
+                while (k < most && in[uint32_t(p) + k] == in[i + k]) k++;
+                if (k <= length) continue;
+                length = k, place = uint32_t(p);
+                if (k == most) break;
+            }
+        }
+        const uint32_t step = length > 2 ? length : 1;
+        if (length > 2) {
+            const uint32_t at = (kStart + place) % kRing;
+            out[n++] = uint8_t(at);
+            out[n++] = uint8_t((at >> 4 & 0xF0) | (length - 3));
+        } else {
+            out[flags] |= uint8_t(1u << items);
+            out[n++] = in[i];
+        }
+        items++;
+        for (const uint32_t end = i + step; i < end; i++) {
+            if (i + 3 > size) continue;
+            int32_t& head = first[slot(i)];
+            before[i % kRing] = head;
+            head = int32_t(i);
+        }
+    }
+    return n;
+}
+bool pack(Context& c) {  // (from, to, size)
+    const uint32_t size = c.r[5];
+    if (size == 0 || size > (1u << 20)) return false;
+    const uint8_t* const in = ram(c, c.r[3], size);
+    if (!in) return false;
+    static std::vector<uint8_t> packed;
+    if (packed.size() < size * 9 / 8 + 8) packed.resize(size * 9 / 8 + 8);
+    const uint32_t n = pack_script(in, size, packed.data());
+    uint8_t* const out = ram(c, c.r[4], n);
+    if (!out) return false;
+    if (n < size) std::memcpy(out, packed.data(), n);  // else the game keeps the script as it is
+#ifndef __SWITCH__
+    static const bool test = std::getenv("FEPOR_LOAD_CHECK") != nullptr;
+    static unsigned long long scripts = 0, before = 0, ours = 0, theirs = 0, wrong = 0;
+    if (test) {
+        std::vector<uint8_t> ring(4096, 0x20), back;
+        uint32_t at = 0xFEE, p = 0;
+        const auto put = [&](uint8_t b) { back.push_back(b), ring[at] = b, at = (at + 1) & 4095; };
+        for (uint32_t bits = 0; p < n;) {
+            if (((bits >>= 1) & 0x100) == 0) bits = packed[p++] | 0xFF00u;
+            if (p >= n) break;
+            if (bits & 1) put(packed[p++]);
+            else {
+                const uint32_t from = packed[p] | (packed[p + 1] & 0xF0u) << 4, count = (packed[p + 1] & 15u) + 3;
+                p += 2;
+                for (uint32_t k = 0; k < count; k++) put(ring[(from + k) & 4095]);
+            }
+        }
+        wrong += back.size() != size || std::memcmp(back.data(), in, size) != 0;
+        Context copy = c;
+        f_8000a8c4_exact(copy);
+        scripts++, before += size, ours += n, theirs += copy.r[3];
+        if (n < size) std::memcpy(out, packed.data(), n);
+        if (scripts % 500 == 0)
+            std::fprintf(stderr, "pack check: %llu scripts, %llu bytes, ours %llu, the game's %llu, wrong %llu\n", scripts, before, ours, theirs, wrong);
+    }
+#endif
+    c.r[3] = n;
+    ticks(c, size / 16);
+    return true;
+}
+
+// The names in scripts, each kept once. The game compares a new one with all before it.
+bool find_name(Context& c) {  // (text)
+    constexpr uint32_t kList = 0u - 0x7998u, kCount = 0u - 0x7994u, kFree = 0u - 0x79A0u;  // from r13
+    static std::unordered_map<uint32_t, uint32_t> places;
+    static uint32_t list_was = 0, known = 0;
+    const uint32_t list = g32(ram(c, c.r[13] + kList, 4)), count = g32(ram(c, c.r[13] + kCount, 4));
+    const uint8_t *const all = ram(c, list, 8), *const text = ram(c, c.r[3], 1);
+    if (!all || !text || count > 100000 || !ram(c, list, (count + 1) * 8)) return false;
+    if (list != list_was || count < known) places.clear(), known = 0, list_was = list;
+    for (; known < count; known++) places.emplace(g32(all + known * 8), known);
+    uint32_t crc = 0xFFFFFFFFu, n = 0;
+    for (; text[n]; n++) {
+        crc ^= text[n];
+        for (int i = 0; i < 8; i++) crc = crc >> 1 ^ (crc & 1 ? 0xEDB88320u : 0);
+    }
+    if (n == 0) return false;
+    uint32_t result;
+    if (const auto it = places.find(crc); it != places.end()) {
+        if (g32(all + it->second * 8) != crc) {
+            places.clear(), known = 0;
+            return false;
+        }
+        result = g32(all + it->second * 8 + 4);
+    } else {
+        result = g32(ram(c, c.r[13] + kFree, 4));
+        uint8_t* const to = ram(c, result, n + 1);
+        if (!to) return false;
+        std::memcpy(to, text, n + 1);
+        p32(ram(c, c.r[13] + kFree, 4), result + n + 1);
+        uint8_t* const entry = ram(c, list + count * 8, 8);
+        p32(entry, crc), p32(entry + 4, result);
+        p32(ram(c, c.r[13] + kCount, 4), count + 1);
+    }
+    c.r[3] = result;
+    ticks(c, n);
+    return true;
+}
+
 #if defined(__SWITCH__)
 #define NATIVE(address, name)                                      \
     void f_##address(fepor::Context& __restrict c) {               \
@@ -766,5 +927,9 @@ NATIVE(800d98f0, line_hits)
 NATIVE(80076170, box_in_light)
 NATIVE(800762c0, sphere_in_light)
 NATIVE(80215080, square_root)
+NATIVE(8001a9b8, to_audio_memory)
+NATIVE(8001aafc, from_audio_memory)
+NATIVE(8000a8c4, pack)
+NATIVE(800ee63c, find_name)
 
 Trail fepor::trails[kTrails];

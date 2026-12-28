@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -36,6 +37,7 @@
 #include "fepor/dispatch.h"
 #include "fepor/rt.h"
 
+namespace fepor_nx { void loading_art(uint32_t* argb); }
 namespace {
 
 fepor::rt::Disc g_disc;
@@ -254,6 +256,23 @@ int main(int argc, char** argv) {
         fepor::rt::clock_set_milli(std::atoi(speed));  // 1000: as the console
     if (const char* wav = std::getenv("FEPOR_WAV"); wav && *wav) m.hw.set_audio_sink(new RawSound(wav));
     uint32_t entry = 0;
+    if (std::getenv("FEPOR_DATE")) {  // the clock of the PC, as on the console
+        std::time_t t = std::time(nullptr);
+        t += std::localtime(&t)->tm_gmtoff;
+        fepor::rt::machine().set_date(uint64_t(t - 946684800));
+    }
+    fepor::rt::picture_drawn = fepor_nx::loading_art;
+    fepor::rt::pro_controller = std::getenv("FEPOR_PRO") != nullptr;
+    if (std::getenv("FEPOR_KEYBOARD"))  // the text that the console's keyboard gives; empty: cancelled
+        fepor::rt::keyboard_ask = [](const fepor::rt::KeyboardAsk& a) {
+            fepor::rt::log_printf("keyboard: \"%s\", \"%s\", %d to %d%s\n", a.title.c_str(), a.text.c_str(), a.min, a.max, a.plain ? ", plain" : "");
+            std::thread([] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                const std::string t = std::getenv("FEPOR_KEYBOARD");
+                fepor::rt::keyboard_answer(!t.empty(), t);
+            }).detach();
+            return true;
+        };
     if (!fepor::rt::boot_machine(m, g_disc, &entry, &err)) {
         std::fprintf(stderr, "host: boot: %s\n", err.c_str());
         return 2;

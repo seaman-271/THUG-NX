@@ -20,6 +20,7 @@ struct MenuState {
     std::atomic<int> spec{1};       // settings.ini "spec" (1 specialised TEV shaders, 0 generic)
     std::atomic<int> docked{0};     // 1080p picture on the handheld screen
     std::atomic<int> films{1};      // skipped at the start: 0 none, 1 the logos, 2 the logos and the intro
+    std::atomic<int> autosave{1};   // the story saves itself
     std::atomic<int> film{0};       // remove the movies' interlacing lines (movie_film.h)
     std::atomic<int> menuhold{1};   // Minus opens the menu 0 when pressed, 1 when held
     std::atomic<int> smaa{0};       // smooth the edges of the 3D scene (render_effects.cpp)

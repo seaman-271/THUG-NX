@@ -33,6 +33,8 @@ set(CORE_SOURCES
   src/render.cpp
   src/tev_glsl.cpp
   ../render/frame_queue.cpp
+  ../render/loading_art.cpp
+  ../render/png_image.cpp
   src/di.cpp
   src/exi.cpp
   src/card.cpp

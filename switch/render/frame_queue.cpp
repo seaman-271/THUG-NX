@@ -263,6 +263,7 @@ struct KnownCopy : EfbCopy {  // EfbCopy itself goes into save states
 
 class FrameSink final : public GxSink {
 public:
+    int draws_ = 0;  // since the last picture
     explicit FrameSink(std::shared_ptr<FrameQueue> q) : q_(std::move(q)) {
         auto w = std::make_shared<TexSnap>();
         w->w = 1;
@@ -273,6 +274,7 @@ public:
 
     void on_draw(GxDrawCall& d, const uint8_t* ram, const GxTluts& tluts) override {
         if (q_->stopped()) return;
+        draws_++;
         sync_efb_epoch();
         follow_moves();
         if (cache_bytes_ > kTexCacheLimit) {
@@ -322,6 +324,7 @@ public:
             ev.h = c.height;
             q_->push(std::move(ev));
             g_stats.game_frames += 1;
+            if (std::exchange(draws_, 0) > 300) loading.store(false, std::memory_order_relaxed);  // no loading picture has so many
             clear_memos();
         } else {
             const uint32_t w0 = std::min<uint32_t>(std::max<uint32_t>(c.width, 1), (uint32_t)kEfbW);

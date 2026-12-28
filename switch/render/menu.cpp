@@ -16,6 +16,7 @@
 #include "fepor/rt.h"
 #include "menu_font.h"
 #include "save_cards.h"
+#include "users.h"
 
 namespace fepor_nx {
 namespace {
@@ -177,6 +178,15 @@ constexpr Item kItems[] = {
      1,
      &MenuState::films,
      {"Nothing", "Logos", "Logos and intro"}},
+    {Kind::Check,
+     2,
+     "Autosave",
+     "Saves the story after goals, between chapters and when you leave a level.",
+     "autosave",
+     2,
+     1,
+     &MenuState::autosave,
+     {}},
     {Kind::Card, 2, "microSD", "Each one has its own saves.", nullptr, 0, 0, nullptr, {}},
     {Kind::UseCard,
      2,
@@ -421,7 +431,8 @@ MenuImage menu_render(uint8_t* pixels, bool open, bool big, bool docked) {
     }
     if (kItems[cur].tab == kSavesTab) {
         const SaveCards& cards = save_cards();
-        c.text(pad, y + (line - c.font_height()) / 2, "Cards", kDim);
+        const std::string title = user_name().empty() ? "Cards" : "Cards of " + user_name();
+        c.text(pad, y + (line - c.font_height()) / 2, title.c_str(), kDim);
         for (int i = 0; i < kMaxCards; i++) {
             const CardInfo info = cards.info(i);
             if (!info.exists) continue;

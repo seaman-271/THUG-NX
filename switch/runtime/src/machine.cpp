@@ -85,7 +85,7 @@ Machine::~Machine() = default;
 
 uint64_t Machine::timebase() const {
     // Gekko time base: bus clock / 4 = 40.5 MHz.
-    return (uint64_t)((__uint128_t)now_ns() * 405 / 10000);
+    return time_offset + (uint64_t)((__uint128_t)now_ns() * 405 / 10000);
 }
 
 uint32_t Machine::read_u32(uint32_t ea) const {

@@ -8,6 +8,7 @@
 #include "fepor/rt.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -335,6 +336,7 @@ struct Hw::Impl {
     // pictures on the screen this way, all 286,720 pixels. ARGB; poke_set marks the written ones.
     std::vector<uint32_t> poke;
     std::vector<uint8_t> poke_set;
+    std::array<std::vector<GxPoke>, kGxChunks> gx_slot_pokes;  // drawn by the worker before the commands of that chunk
     bool poked = false;
     bool trace_hw = false, trace_vi = false, trace_gx = false;
     bool has_limit = false;
@@ -631,11 +633,14 @@ void gx_record(Hw::Impl& s, const uint8_t* src, uint32_t n) {
 
 constexpr uint32_t kPokeW = 640, kPokeH = 528;
 
-// Guest thread, with the worker standing still.
-void send_pokes(Hw::Impl& s) {
+// The rectangles of all pixels written since the last command.
+std::vector<GxPoke> take_pokes(Hw::Impl& s) {
+    std::vector<GxPoke> all;
     s.poked = false;
+    if (picture_drawn && std::all_of(s.poke_set.begin(), s.poke_set.begin() + kPokeW * 448, [](uint8_t set) { return set != 0; }))
+        picture_drawn(s.poke.data());
     std::vector<GxPoke> open, next;  // rectangles that reach the row above, from left to right
-    const auto send = [&](const GxPoke& p) { s.tap.on_poke(p); };
+    const auto send = [&](GxPoke& p) { all.push_back(std::move(p)); };
     for (uint32_t y = 0; y < kPokeH; y++) {
         uint8_t* const set = &s.poke_set[(size_t)y * kPokeW];
         const uint32_t* const row = &s.poke[(size_t)y * kPokeW];
@@ -660,8 +665,9 @@ void send_pokes(Hw::Impl& s) {
         while (k < open.size()) send(open[k++]);
         open.swap(next);
     }
-    for (const GxPoke& p : open) send(p);
+    for (GxPoke& p : open) send(p);
     std::fill(s.poke_set.begin(), s.poke_set.end(), 0);
+    return all;
 }
 
 void poke_colour(Hw::Impl& s, const EfbAccess& a, uint32_t value) {
@@ -685,8 +691,12 @@ void gx_append(Hw::Impl& s, const uint8_t* src, uint32_t n) {
         off = 0;
     }
     if (off == 0) {
-        if (__builtin_expect(s.poked, 0)) send_pokes(s);
         gx_acquire_slot(s);
+        // Not at once: at a breakpoint the worker still has older commands, and they would draw over the picture.
+        if (__builtin_expect(s.poked, 0)) {
+            if (gx_at_break(s) && s.gx_active.load(std::memory_order_acquire) != 0) log_printf("gx: a picture waits behind a breakpoint\n");
+            s.gx_slot_pokes[s.gx_prod % kGxChunks] = take_pokes(s);
+        }
         s.gx_cur_mem = s.gx_slot_mem.data() + (size_t)(s.gx_prod % kGxChunks) * kGxChunkSize;
     }
     std::memcpy(s.gx_cur_mem + off, src, n);
@@ -715,6 +725,10 @@ void gx_worker_loop(Hw::Impl* sp) {
         tap.finish = false;
         tap.has_token = false;
         const uint64_t t0 = profile_ns();
+        if (std::vector<GxPoke>& pokes = s.gx_slot_pokes[slot]; __builtin_expect(!pokes.empty(), 0)) {
+            for (const GxPoke& p : pokes) tap.on_poke(p);
+            pokes.clear();
+        }
         s.gx.feed(s.gx_slot_mem.data() + (size_t)slot * kGxChunkSize, len, ram, &tap);
         if (s.gx_active.load(std::memory_order_relaxed) == 1) tap.on_idle();  // this was the last one
         g_guest_perf.gx_feed_ns.fetch_add(profile_ns() - t0, std::memory_order_relaxed);
@@ -868,6 +882,8 @@ Hw::Hw() : impl_(new Impl()) {
     }
 }
 
+uint8_t* Hw::aram(uint32_t at, uint32_t size) { return impl_->dsp.aram(at, size); }
+
 Hw::~Hw() { gx_stop(*impl_); }
 
 void Hw::set_video_mode(bool pal) { impl_->vi_period = pal ? 20000000u : 16683000u; }
@@ -900,7 +916,8 @@ uint32_t Hw::read(uint32_t ea, uint32_t size) {
     EfbAccess a;
     if (efb_decode(ea, a)) {
         flush_pending(s, true);  // EFB peeks observe GX output
-        if (s.poked) send_pokes(s);
+        if (s.poked)
+            for (const GxPoke& p : take_pokes(s)) s.tap.on_poke(p);
         return efb_read(s, ea, a, size);
     }
     if (!contains(ea)) die("read of unmapped address 0x%08x (%u bytes)", ea, size);
