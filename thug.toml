@@ -1,0 +1,26 @@
+# Tony Hawk's Underground, GTDE52 rev 0, on the image made by tools/split_dol.py
+[analysis]
+
+[[analysis.hle]]
+addr = 0x80207bb0
+name = "OSSaveContext"
+[[analysis.hle]]
+addr = 0x80207c30
+name = "OSLoadContext"
+unwinds = true
+resumes_at = 0x80207bb0
+[[analysis.hle]]
+addr = 0x80208164
+name = "OSReport"
+[[analysis.hle]]          # DCInvalidateRange, DCFlushRange, DCStoreRange
+addr = 0x802073f8
+name = "DCRange"
+[[analysis.hle]]
+addr = 0x80207428
+name = "DCRange"
+[[analysis.hle]]
+addr = 0x80207458
+name = "DCRange"
+[[analysis.hle]]
+addr = 0x8020950c
+name = "OSResetSystem"

@@ -1,0 +1,29 @@
+# Build output
+build/
+*.nro
+*.nacp
+*.elf
+*.map
+*.o
+*.a
+__pycache__/
+
+# The recompiler, cloned by tools/gen_game.sh
+reference/
+
+# Everything that comes from the game's disc: never commit any of it
+out/
+disc/
+run/
+ryu/
+*.iso
+*.gcm
+*.ciso
+*.rvz
+*.gcz
+*.dol
+*.gci
+*.raw
+*.log
+*.profdata
+*.profraw

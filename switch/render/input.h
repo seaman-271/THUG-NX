@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Switch HID input -> GameCube controller state for the emulated SI ports 1 and 2, and rumble back.
+#pragma once
+
+#include <memory>
+
+namespace fepor_nx {
+
+// Owns the libnx PadStates of two players on a dedicated thread. The thread samples the
+// controllers at 500 Hz, maps buttons/sticks to the GameCube PadState and sends
+// every change to the runtime. Presses and sticks go out immediately. SI latches D-pad taps.
+// Other buttons retain the 8 ms release filter. The guest samples once per
+// retrace (60 Hz). MINUS opens/closes the settings menu and is not sent
+// to the guest; while the menu is open, game input is held at neutral.
+class Input {
+public:
+    Input();
+    ~Input();
+    Input(const Input&) = delete;
+    Input& operator=(const Input&) = delete;
+
+    bool start();
+    void stop();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace fepor_nx
