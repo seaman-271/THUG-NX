@@ -41,7 +41,8 @@ extern "C" void fepor_fifo_write(const void* src, int size);
     X(801f6164) X(801f4ff8) X(801f5334) X(801f6cf4) X(801f477c) \
     X(8024d84c) X(8024d958) X(8024db84) X(80076540) X(80072f34) X(8007805c) \
     X(800d98f0) X(80076170) X(800762c0) X(80215080) \
-    X(8001a9b8) X(8001aafc) X(8000a8c4) X(800ee63c)
+    X(8001a9b8) X(8001aafc) X(8000a8c4) X(800ee63c) X(8021ac30) \
+    X(8000c45c) X(80078690)
 #define X(a) void f_##a##_exact(fepor::Context& __restrict c);
 NATIVE_LIST(X)
 #undef X
@@ -688,6 +689,39 @@ bool from_audio_memory(Context& c) {  // (where, from, size)
     return true;
 }
 
+// Animations are read from the audio memory piece by piece, some 270 for each picture, and the game stands still
+// until the interrupt says that a piece has arrived. Copy it at once instead. Only when no other transfer is under
+// way: one of them may be on the way to the same place.
+bool request_audio_memory(Context& c) {  // (request, owner, direction, priority, from, to, size, what to call then)
+    constexpr uint32_t kPieceArrived = 0x800227FCu;           // clears the byte the game waits for
+    constexpr uint32_t kArriving = 0u - 0x7D30u;              // from r13: that byte
+    constexpr uint32_t kQueues = 0u - 0x6820u;                // from r13: waiting (two lists), then what runs now
+    if (c.r[10] != kPieceArrived || c.r[5] != 1) return false;
+    const uint32_t n = c.r[9];
+    const uint8_t* const busy = ram(c, c.r[13] + kQueues, 0x20);
+    uint8_t* const arriving = ram(c, c.r[13] + kArriving, 1);
+    if (!busy || !arriving || !n || n > 0x10000 || ((n | c.r[7] | c.r[8]) & 31)) return false;
+    if (g32(busy) | g32(busy + 8) | g32(busy + 0x18) | g32(busy + 0x1C)) return false;
+    uint8_t* const to = ram(c, c.r[8], n);
+    const uint8_t* const from = fepor::rt::machine().hw.aram(c.r[7], n);
+    if (!to || !from) return false;
+#ifndef __SWITCH__
+    if (static const bool check = std::getenv("FEPOR_PIECE_CHECK"); check) {  // leave it to the game and look later (one wrong per level load: its buffer is reused)
+        static std::vector<uint8_t> want;
+        static const uint8_t* at = nullptr;
+        static unsigned right = 0, wrong = 0;
+        if (at) ++(std::memcmp(at, want.data(), want.size()) ? wrong : right);
+        if ((right + wrong) % 5000 == 1) std::fprintf(stderr, "pieces: %u right, %u wrong\n", right, wrong);
+        want.assign(from, from + n), at = to;
+        return false;
+    }
+#endif
+    std::memcpy(to, from, n);
+    fepor::memory_written(c.r[8] & 0x3FFFFFFFu, n);
+    *arriving = 0;
+    return true;
+}
+
 // Every script is packed (LZSS, 4 KB back, 3 to 18 bytes) when it is loaded. The game looks for the longest
 // match in a tree; here lists of the places where the same three bytes begin. The packed text is as valid.
 // Returns the packed size. out must have room for size * 9 / 8 + 2 bytes.
@@ -773,6 +807,82 @@ bool pack(Context& c) {  // (from, to, size)
 #endif
     c.r[3] = n;
     ticks(c, size / 16);
+    return true;
+}
+
+// The other way: from the audio memory. The game fetches every byte through a function and a window of 16 KB.
+#ifndef __SWITCH__
+uint32_t unpacked_from = 0, unpacked_to = 0;  // for check()
+#endif
+bool unpack(Context& c) {  // (from, to, packed size)
+    constexpr uint32_t kRing = 0x802E6584u, kWindow = 0x4000;
+    constexpr uint32_t kFrom = 0u - 0x6CD0u, kSize = 0u - 0x7F88u, kLeft = 0u - 0x7F84u, kAt = 0u - 0x7F80u;  // from r13
+    const uint32_t n = c.r[5];
+    uint8_t* const ring = ram(c, kRing, 4096);
+    uint8_t* const to = ram(c, c.r[4], 1);
+    const uint8_t* const from = fepor::rt::machine().hw.aram(c.r[3], n);
+    uint8_t* const here = ram(c, c.r[13] - 0x8000u, 0x8000u);
+    if (!ring || !to || !from || !here || !n || n > (16u << 20)) return false;
+    const auto own = [&](uint32_t offset) { return here + (offset + 0x8000u); };
+    if (g32(own(kLeft))) return false;
+    std::memset(ring, 0x20, 0xFEE);
+    const uint8_t* in = from;
+    const uint8_t* const end = from + n;
+    uint8_t* out = to;
+    uint8_t* const last = c.ram + kRamSize - 18;
+    uint32_t w = 0xFEE, flags = 0;
+    while (out <= last) {
+        flags >>= 1;
+        if (!(flags & 0x100)) {
+            if (in == end) break;
+            flags = *in++ | 0xFF00u;
+        }
+        if (in == end) break;
+        if (flags & 1) {
+            ring[w] = *out++ = *in++;
+            w = (w + 1) & 0xFFF;
+            continue;
+        }
+        const uint32_t low = *in++, high = in == end ? 0 : *in++;
+        uint32_t place = low | (high << 4 & 0xF00);
+        for (uint32_t k = (high & 15) + 3; k; k--, place++) {
+            ring[w] = *out++ = ring[place & 0xFFF];
+            w = (w + 1) & 0xFFF;
+        }
+    }
+#ifndef __SWITCH__
+    unpacked_from = uint32_t(to - c.ram), unpacked_to = uint32_t(out - c.ram);
+#endif
+    const uint32_t windows = (n + kWindow - 1) / kWindow;
+    p32(own(kFrom), c.r[3] + windows * kWindow);
+    p32(own(kSize), n - windows * kWindow);
+    p32(own(kLeft), 0);
+    p32(own(kAt), n - (windows - 1) * kWindow);
+    p32(ram(c, c.r[13] + kCopyDone, 4), 1);
+    ticks(c, uint32_t(out - to) / 16);
+    return true;
+}
+
+// Takes the triangles out of a part of a skater that lie under clothes. The list has them for all the parts, by part:
+// 12 bytes each, the part at 4. For every triangle the game went through the parts before this one again. That was
+// 80 ms each time a menu made a skater. Give it the places of this part only.
+bool hide_under_clothes(Context& c) {  // (mask, list, its length, part)
+    const uint8_t* const part = ram(c, c.r[6], 0x14);
+    const uint8_t* const strip = part ? ram(c, g32(part + 0x10), 0x30) : nullptr;
+    const uint32_t n = c.r[5];
+    const uint8_t* const list = n < 0x100000 ? ram(c, c.r[4], n * 12) : nullptr;
+    if (!strip || !list || !n) return false;
+    const uint32_t mine = g32(strip + 0x2C), mask = c.r[3];
+    const auto of = [&](uint32_t i) { return uint32_t(list[i * 12 + 4] << 8 | list[i * 12 + 5]); };
+    uint32_t first = n, end = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!(g32(list + i * 12) & mask)) continue;
+        if (of(i) > mine) break;
+        if (of(i) == mine) first = std::min(first, i), end = i + 1;
+    }
+    c.r[5] = end > first ? end - first : 0;
+    if (c.r[5]) c.r[4] += first * 12;
+    f_80078690_exact(c);
     return true;
 }
 
@@ -871,12 +981,15 @@ void check(Context& c, bool (*fn)(Context&), HostFn exact, const char* name, uns
         return;
     }
     const uint32_t sp = start.r[1] & 0x3FFFFFFFu;
+    const uint32_t frame = fn == unpack || fn == hide_under_clothes ? 0xC000 : 0x400;
     uint32_t diffs = 0, first = 0, worst = 0;
     for (uint32_t i = 0; i < kRamSize; i += 4) {
-        if (i + 0x400 >= sp && i < sp + 8) continue;  // the original's own frame and its LR save
+        if (i + frame >= sp && i < sp + 8) continue;  // the original's own frame and its LR save
         const uint32_t x = g32(after.data() + i), y = g32(c.ram + i);
         if (x == y) continue;
+        if (fn == unpack && (i + 3 < unpacked_from || i >= unpacked_to) && (i < 0x2E6584 || i >= 0x2E7584)) continue;  // the original waits for the audio memory meanwhile: clocks and lists of the system
         if (!diffs++) first = i;
+        if (std::getenv("FEPOR_NATIVE_LIST")) std::fprintf(stderr, "diff %06x %08x %08x\n", i, x, y);
         const uint32_t u = x > y ? x - y : y - x;
         if (u > worst) worst = u;
     }
@@ -931,5 +1044,8 @@ NATIVE(8001a9b8, to_audio_memory)
 NATIVE(8001aafc, from_audio_memory)
 NATIVE(8000a8c4, pack)
 NATIVE(800ee63c, find_name)
+NATIVE(8021ac30, request_audio_memory)
+NATIVE(8000c45c, unpack)
+NATIVE(80078690, hide_under_clothes)
 
 Trail fepor::trails[kTrails];

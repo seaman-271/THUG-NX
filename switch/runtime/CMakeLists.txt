@@ -46,7 +46,10 @@ set(CORE_SOURCES
   ${GEN_DIR}/dispatch.cpp
 )
 
-file(GLOB GEN_UNITS CONFIGURE_DEPENDS "${GEN_DIR}/unit_*.cpp")
+# For the compiler profile this must be build/switch/trim, the code that the Switch build compiles: a profile fits only
+# functions with the same branches.
+set(UNIT_DIR "${GEN_DIR}" CACHE PATH "Where the game units come from")
+file(GLOB GEN_UNITS CONFIGURE_DEPENDS "${UNIT_DIR}/unit_*.cpp")
 list(LENGTH GEN_UNITS unit_count)
 if(unit_count LESS 1)
   message(FATAL_ERROR "no generated units in ${GEN_DIR}: run tools/gen_game.sh first")

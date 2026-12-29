@@ -3,7 +3,7 @@
 # its own profile in ryu/, headless, and takes a screenshot every EVERY seconds into run/NAME/.
 W=$(cd "$(dirname "$0")/.." && pwd); P=$W/ryu; D=$P/sdcard/switch/thug-nx; O=$W/run/$1; N=${4:-5}
 mkdir -p "$O"; rm -f "$O"/*.png; rm -rf "$D/logs"
-{ echo "FEPOR_PAD=$3"; echo "FEPOR_PAD_CLOCK=frames"; [ -n "$WIDE" ] && echo "FEPOR_WIDE=$WIDE"; [ -n "$LEVEL" ] && echo "FEPOR_LEVEL=$LEVEL"; [ -n "$SPEED" ] && echo "FEPOR_SPEED=$SPEED"; [ -n "$MENU" ] && echo "FEPOR_MENU=1"; } > "$D/env.txt"
+{ echo "FEPOR_PAD=$3"; echo "FEPOR_PAD_CLOCK=frames"; [ -n "$WIDE" ] && echo "FEPOR_WIDE=$WIDE"; [ -n "$LEVEL" ] && echo "FEPOR_LEVEL=$LEVEL"; [ -n "$SPEED" ] && echo "FEPOR_SPEED=$SPEED"; [ -n "$MENU" ] && echo "FEPOR_MENU=1"; [ -n "$EXTRA" ] && printf '%b\n' "$EXTRA"; } > "$D/env.txt"
 [ -n "$SETTINGS" ] && printf '%b' "$SETTINGS" > "$D/settings.ini"
 # RYUPATCH: a script IN OUT that replaces instructions Ryujinx does not know (vector FCVTPS and the like); none: a plain copy
 if [ -n "$RYUPATCH" ]; then python3 -I "$RYUPATCH" "$W/build/switch/${NRO:-thug-nx-test}.nro" "$P/test.nro"; else cp "$W/build/switch/${NRO:-thug-nx-test}.nro" "$P/test.nro"; fi

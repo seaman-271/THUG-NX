@@ -61,7 +61,7 @@ private:
         std::array<std::vector<Block>, 8> blocks;
         Light most{};  // in the whole texture
     };
-    Glow& glow_of(const std::shared_ptr<const fepor::rt::TexSnap>& picture);
+    Glow& glow_of(const fepor::rt::TexSnap* picture);
     const Glow::Hull& hull_of(Glow& glow, const float (&from)[2], const float (&to)[2], int least);
     const Glow::Block* blocks_of(Glow& glow, size_t number);
 

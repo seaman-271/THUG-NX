@@ -7,6 +7,7 @@
 #include "frame_queue.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -220,6 +221,12 @@ public:
         count_ += 1;
     }
 
+    template <class F>
+    void each(F&& f) {
+        for (Slot& s : slots_)
+            if (s.used) f(s.val);
+    }
+
 private:
     struct Slot {
         uint64_t key = 0;
@@ -278,40 +285,52 @@ public:
         sync_efb_epoch();
         follow_moves();
         if (cache_bytes_ > kTexCacheLimit) {
+            // Events on their way may still show them.
+            cache_.each([&](std::shared_ptr<const TexSnap>& snap) { q_->retire(std::move(snap)); });
             cache_.clear();
             cache_bytes_ = 0;
-            bump_snap_gen();
-        }
-        if (!cur_state_valid_ || d.state_serial != cur_state_serial_) {
-            update_state_snapshot(d.state);
-            cur_state_serial_ = d.state_serial;
-            cur_state_valid_ = true;
+            clear_memos();
         }
         if (tlut_serial_ != d.tlut_serial) {
             tlut_serial_ = d.tlut_serial;
             pal_hash_cache_.clear();
             invalidate_maps();
         }
-        const GxRenderState& s = *cur_state_;
+        const GxRenderState& s = *d.state;
         const uint32_t used = s.used_tex & 0xFFu;
         Event& ev = q_->next_draw();
         ev.kind = EventKind::Draw;
-        ev.map = std::move(d.map);
-        ev.setup = std::move(d.setup);
+        ev.map = d.map.get();
+        ev.setup = d.setup.get();
         ev.prim = d.prim;
-        ev.state = cur_state_;
+        ev.state = &s;
         ev.used_tex = used;
-        // snap[] is null after the move of the previous Event; clear the ids so
-        // unused slots stay at the documented -1 default.
-        for (int m = 0; m < 8; m++) ev.efb_tex[m] = -1;
-        for (int m = 0; m < 8; m++)
-            if ((used & (1u << m)) != 0) resolve_map(m, s, ram, tluts, ev);
+        q_->own(std::move(d.map), std::move(d.setup), d.state);
+        // The textures of a state are the same until something is forgotten; copies of the screen are looked at each time.
+        StateMaps& kept = state_maps_[s.serial % kStateMaps];
+        if (kept.serial == s.serial && kept.gen == map_gen_) {
+            std::memcpy(ev.snap, kept.snap, sizeof ev.snap);
+            for (int32_t& copy : ev.efb_tex) copy = -1;
+        } else {
+            for (int m = 0; m < 8; m++) ev.efb_tex[m] = -1, ev.snap[m] = nullptr;
+            bool plain = true;
+            for (uint32_t left = used; left; left &= left - 1) {
+                const int m = std::countr_zero(left);
+                resolve_map(m, s, ram, tluts, ev);
+                plain &= ev.efb_tex[m] < 0;
+            }
+            if (plain) {
+                kept.serial = s.serial;
+                kept.gen = map_gen_;
+                std::memcpy(kept.snap, ev.snap, sizeof ev.snap);
+            }
+        }
         q_->push_draw(d.vertices);
     }
 
     void on_copy(const GxCopyEfb& c, const uint8_t* ram, const GxTluts& tluts) override {
         (void)tluts;
-        if (q_->stopped()) return;
+        if (q_->stopped()) return q_->miss_copy();
         sync_efb_epoch();
         follow_moves();
         if (c.to_xfb) {
@@ -429,7 +448,8 @@ public:
         ev.kind = EventKind::Draw;
         ev.prim = GxPrim::Quads;
         ev.used_tex = 1;
-        ev.snap[0] = std::move(snap);
+        ev.snap[0] = snap.get();
+        q_->retire(std::move(snap));
         ev.verts.resize(4);
         for (int i = 0; i < 4; i++) {
             const int right = i == 1 || i == 2, low = i >= 2;
@@ -442,7 +462,8 @@ public:
                 for (float& c : colour) c = 1.0f;
             for (auto& uv : v.uv) uv[0] = (float)right, uv[1] = (float)low, uv[2] = 1.0f;
         }
-        ev.state = std::move(st);
+        ev.state = st.get();
+        q_->retire(std::move(st));
         q_->push(std::move(ev));
     }
     void on_idle() override { q_->flush(); }
@@ -520,10 +541,12 @@ private:
         invalidate_maps();
     }
     void invalidate_map(int m) {
+        ++map_gen_;
         map_res_[m].valid = false;
         map_res_[m].snap.reset();
     }
     void invalidate_maps() {
+        ++map_gen_;
         for (auto& r : map_res_) {
             r.valid = false;
             r.snap.reset();
@@ -542,56 +565,29 @@ private:
     };
     MapRes map_res_[8];
 
-    // Reuse state snapshot storage when no queued event still references it.
-    // The pool is as large as the event ring: when the renderer is behind, a
-    // deep queue can hold one distinct state per draw, and a small pool forced
-    // a heap allocation and 700-byte copy for almost every draw. Reuse the
-    // next slot in order; only scan a bounded window if that slot is still in
-    // a batch the renderer has taken but not recycled yet.
-    // Larger than the queue (4096) plus the renderer's batch (128), or slots are
-    // missed and snapshots fall back to a heap allocation per draw.
-    static constexpr size_t kStatePool = 4608;
-    void update_state_snapshot(const GxRenderState& st) {
-        cur_state_.reset();
-        // Stay in the first slots while the queue is short (see free_packet in gx.cpp).
-        if (state_pool_next_ >= 256 && state_pool_[0].use_count() == 1 && state_pool_[128].use_count() == 1)
-            state_pool_next_ = 0;
-        for (size_t tries = 0; tries < 128; tries++) {
-            const size_t k = state_pool_next_;
-            state_pool_next_ = (state_pool_next_ + 1) % kStatePool;
-            if (k >= state_pool_.size()) {
-                auto sp = std::make_shared<GxRenderState>(st);
-                state_pool_.push_back(sp);
-                cur_state_ = std::move(sp);
-                return;
-            }
-            auto& sp = state_pool_[k];
-            if (sp.use_count() == 1) {
-                std::atomic_thread_fence(std::memory_order_acquire);
-                *sp = st;
-                cur_state_ = sp;
-                return;
-            }
-        }
-        if (state_pool_.size() < kStatePool) {
-            // Pool is not at its limit yet: grow it instead of allocating a
-            // throwaway snapshot that can never be reused.
-            auto sp = std::make_shared<GxRenderState>(st);
-            state_pool_.push_back(sp);
-            cur_state_ = std::move(sp);
-            return;
-        }
-        cur_state_ = std::make_shared<GxRenderState>(st);
-    }
+    // What resolve_map() found for a whole state, while nothing in `map_res_` or the list of copies changes for other reasons.
+    static constexpr uint32_t kStateMaps = 1024;
+    struct StateMaps {
+        uint32_t serial = 0, gen = 0;
+        const TexSnap* snap[8] = {};  // `cache_` owns them
+    };
+    std::vector<StateMaps> state_maps_ = std::vector<StateMaps>(kStateMaps);
+    uint32_t map_gen_ = 1;
 
     // hash_bytes() of guest memory, remembered until the game says it wrote there
     // (memory_written). A few places are looked at every time and everything now and then,
     // in case something writes without saying so: "memory-v1" in the log counts those.
-    uint64_t content_hash(const uint8_t* ram, uint32_t a, uint32_t size) {
+    // `often`: look at the few places every time. Textures get that every fourth time: it is nine reads of cold
+    // memory for each texture of a picture. One that changed unannounced before is looked at every time.
+    uint64_t content_hash(const uint8_t* ram, uint32_t a, uint32_t size, bool often = true) {
         const uint64_t stamp = memory_stamp(a, size);
-        const uint64_t spots = hash_spots(ram + a, size);
         const uint64_t key = ((uint64_t)a << 32) | size;
         Content* c = hash_memo_.find(key);
+        if (!often && c && c->stamp == stamp && !c->loose && !check_all_ && (int32_t)(snap_gen_ - c->due) < 0 && ((snap_gen_ + (a >> 5)) & 3)) {
+            g_hash_saved.fetch_add(size, std::memory_order_relaxed);
+            return c->hash;
+        }
+        const uint64_t spots = hash_spots(ram + a, size);
         const bool same = c && c->stamp == stamp && c->spots == spots;
         if (same && !check_all_ && (int32_t)(snap_gen_ - c->due) < 0) {
             g_hash_saved.fetch_add(size, std::memory_order_relaxed);
@@ -599,6 +595,7 @@ private:
         }
         const uint64_t hash = hash_bytes(ram + a, size);
         g_hash_done.fetch_add(size, std::memory_order_relaxed);
+        const bool loose = c && (c->loose || (c->stamp == stamp && c->hash != hash));
         if (c && c->stamp == stamp && c->hash != hash) {
             const uint64_t n = g_hash_stale.fetch_add(1, std::memory_order_relaxed);
             if (n < 8) log_printf("memory-v1: %08x + %#x changed without a word\n", a, size);
@@ -606,7 +603,7 @@ private:
         // Spread the complete looks over the frames.
         const uint32_t due = snap_gen_ + 32 + (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 59);
         if (c) {
-            *c = {hash, stamp, spots, due};
+            *c = {hash, stamp, spots, due, loose};
         } else {
             if (++contents_ > 8192) hash_memo_.clear(), contents_ = 1;
             hash_memo_.emplace(key, {hash, stamp, spots, due});
@@ -651,7 +648,6 @@ private:
                     if (copy_intact(t, a, ram)) {
                         ev.efb_tex[m] = mr.efb;
                         t.used = ++copy_clock_;
-                        ev.snap[m].reset();
                         return;
                     }
                     note_copy_fp_miss(t);
@@ -661,12 +657,9 @@ private:
             }
             invalidate_map(m);
         } else if (same) {
-            ev.efb_tex[m] = -1;
-            ev.snap[m] = mr.snap;
+            ev.snap[m] = mr.snap.get();
             return;
         }
-        ev.snap[m].reset();
-        ev.efb_tex[m] = -1;
         auto store = [&](int32_t efb_id, const std::shared_ptr<const TexSnap>& sn) {
             mr.valid = true;
             mr.addr = td.addr;
@@ -679,7 +672,7 @@ private:
             mr.snap = sn;
         };
         if (td.width == 0 || td.height == 0 || td.width > 1024 || td.height > 1024) {
-            ev.snap[m] = white_;
+            ev.snap[m] = white_.get();
             store(-1, white_);
             return;
         }
@@ -711,7 +704,7 @@ private:
         }
 #endif
         auto sn = snapshot(td, ram, tluts);
-        ev.snap[m] = sn;
+        ev.snap[m] = sn.get();
         store(-1, std::move(sn));
     }
 
@@ -720,6 +713,7 @@ private:
     int16_t efb_map_[512] = {};
     static size_t efb_slot(uint32_t addr) { return (size_t)(((addr >> 5) * 2654435761u) >> 23) & 511u; }
     void efb_rebuild() {
+        ++map_gen_;
         std::memset(efb_map_, 0, sizeof efb_map_);
         for (size_t i = 0; i < efb_.size(); i++) {
             size_t k = efb_slot(efb_[i].addr);
@@ -739,7 +733,9 @@ private:
 
     std::shared_ptr<const TexSnap> snapshot(const GxTextureDesc& d, const uint8_t* ram, const GxTluts& tluts) {
         const size_t size = image_size(d.format, d.width, d.height);
-        const uint32_t a = d.addr & 0x01FFFFFFu;
+        const uint8_t* const film = film_copy(d.addr, size);
+        const uint32_t a = film ? 0 : d.addr & 0x01FFFFFFu, place = film ? d.addr : a;
+        if (film) ram = film;
         if (a > kRamLimit || size > kRamLimit - a) return white_;
 
         // palette lookup only for palette (indexed) formats: exact TMEM offset,
@@ -783,17 +779,17 @@ private:
         SnapCacheEntry* sc = nullptr;
         {
             const uint32_t h =
-                ((a >> 2) ^ (d.width * 0x9E3779B1u) ^ (d.height * 0x85EBCA6Bu) ^ ((uint32_t)d.format * 0xC2B2AE35u) ^
+                ((place >> 2) ^ (d.width * 0x9E3779B1u) ^ (d.height * 0x85EBCA6Bu) ^ ((uint32_t)d.format * 0xC2B2AE35u) ^
                  (indexed ? (d.tlut_offset * 0x27D4EB2Fu) ^ (uint32_t)pal_hash ^ (uint32_t)(pal_hash >> 32) : 0u)) &
                 (kSnapCacheSize - 1);
             sc = &snap_cache_[h];
-            if (sc->valid && sc->gen == snap_gen_ && sc->addr == a && sc->width == d.width && sc->height == d.height &&
+            if (sc->valid && sc->gen == snap_gen_ && sc->addr == place && sc->width == d.width && sc->height == d.height &&
                 sc->format == d.format && sc->indexed == indexed &&
                 (!indexed || (sc->tlut_offset == d.tlut_offset && sc->pal_hash == pal_hash)))
                 return sc->snap;
         }
 
-        const uint64_t content = content_hash(ram, a, (uint32_t)size);
+        const uint64_t content = film ? hash_bytes(ram, size) : content_hash(ram, a, (uint32_t)size, false);
 
         uint64_t key = 0xcbf29ce484222325ull;
         auto mix = [&](uint64_t v) { key = (key ^ v) * 0x100000001b3ull; };
@@ -807,7 +803,7 @@ private:
         mix(pal_hash);
         if (const std::shared_ptr<const TexSnap>* hit = cache_.find(key)) {
             if (sc) {
-                sc->addr = a;
+                sc->addr = place;
                 sc->width = d.width;
                 sc->height = d.height;
                 sc->format = d.format;
@@ -848,7 +844,7 @@ private:
         cache_bytes_ += snap->rgba.size();
         cache_.emplace(key, snap);
         if (sc) {
-            sc->addr = a;
+            sc->addr = place;
             sc->width = d.width;
             sc->height = d.height;
             sc->format = d.format;
@@ -864,11 +860,6 @@ private:
 
     std::shared_ptr<FrameQueue> q_;
     uint32_t poke_serial_ = 0;
-    std::shared_ptr<GxRenderState> cur_state_;
-    std::vector<std::shared_ptr<GxRenderState>> state_pool_;
-    size_t state_pool_next_ = 0;
-    uint32_t cur_state_serial_ = 0;
-    bool cur_state_valid_ = false;
     std::vector<KnownCopy> efb_;
     int64_t next_copy_id_ = 1;
     uint64_t copy_clock_ = 0;
@@ -878,6 +869,7 @@ private:
     struct Content {
         uint64_t hash = 0, stamp = 0, spots = 0;
         uint32_t due = 0;  // the generation to look at everything again
+        bool loose = false;  // changed unannounced once: look every time
     };
     FlatMap<Content> hash_memo_;
     size_t contents_ = 0;
@@ -902,142 +894,121 @@ void frame_queue_hash_stats_and_reset(uint64_t (&out)[3]) {
 
 uint64_t frame_queue_copy_fp_misses_and_reset() { return g_copy_fp_miss.exchange(0, std::memory_order_relaxed); }
 
-// Before the first draw of a group: wait until there is room for a whole one.
-void FrameQueue::start_group() {
-    const size_t pending = in_ring_.load(std::memory_order_acquire);
-    dropping_ = false;
-    if (pending == 0 && tail_ >= 4 * kGroup) {
-        // The renderer keeps pace: reuse the entries still in the cache.
-        std::lock_guard<std::mutex> lk(mu_);
-        if (count_ == 0) head_ = tail_ = 0;
-        return;
+void EventGroup::release() {
+    for (size_t i = 0; i < mapCount; i++) maps[i].reset();
+    for (size_t i = 0; i < setupCount; i++) setups[i].reset();
+    for (size_t i = 0; i < stateCount; i++) states[i].reset();
+    mapCount = setupCount = stateCount = count = 0;
+    retired.clear();
+    present = false;
+}
+
+// Before the first event of a group: take back the finished ones, and wait until there is room for a whole one.
+void FrameQueue::open_group() {
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        const auto room = [&] { return stopped_.load(std::memory_order_acquire) || pending_ + EventGroup::kSize < kMaxPending; };
+        if (!room()) {
+            const uint64_t t0 = profile_ns();
+            full_ = true;
+            space_cv_.wait(lk, room);
+            full_ = false;
+            g_wait_ns.fetch_add(profile_ns() - t0, std::memory_order_relaxed);
+        }
+        back_.swap(returned_);
     }
-    if (pending + kGroup < kMaxPending) return;
-    std::unique_lock<std::mutex> lk(mu_);
-    const auto room = [&] { return stopped_.load(std::memory_order_acquire) || count_ + kGroup < kMaxPending; };
-    if (!room()) {
-        const uint64_t t0 = profile_ns();
-        full_ = true;
-        space_cv_.wait(lk, room);
-        full_ = false;
-        g_wait_ns.fetch_add(profile_ns() - t0, std::memory_order_relaxed);
+    for (EventGroup* group : back_) {
+        group->release();
+        free_.push_back(group);
     }
-    dropping_ = count_ + kGroup >= kMaxPending;
+    back_.clear();
+    if (free_.empty()) {
+        all_.push_back(std::make_unique<EventGroup>());
+        free_.push_back(all_.back().get());
+    }
+    open_ = free_.back();
+    free_.pop_back();
 }
 
 // Show the group to the renderer.
-void FrameQueue::publish() {
-    if (!dropping_) {
-        tail_ = (tail_ + grouped_) % kMaxPending;
-        count_ += grouped_;
-        in_ring_.store(count_, std::memory_order_release);
-        enqueued_.store(enqueued_.load(std::memory_order_relaxed) + grouped_, std::memory_order_relaxed);
+void FrameQueue::publish(bool present) {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (stopped_.load(std::memory_order_acquire)) {
+        lk.unlock();
+        for (size_t i = 0; i < open_->count; i++) late_copies_ += open_->events[i].kind == EventKind::Copy;
+        open_->release();
+        return;
     }
-    grouped_ = 0;
-    if (spare_.empty()) spare_.swap(free_);
+    open_->present = present;
+    queued_presents_ += present;
+    queued_ += open_->count;
+    pending_ += open_->count;
+    ready_.push_back(open_);
+    open_ = nullptr;
+    // Not worth waking for a few draws: more follow, and the renderer looks by itself every millisecond.
+    if (sleeping_ && (present || queued_ >= 16)) {
+        sleeping_ = false;
+        lk.unlock();
+        cv_.notify_one();
+    }
 }
 
 void FrameQueue::push(Event&& ev) {
-    std::unique_lock<std::mutex> lk(mu_);
-    publish();
-    const auto room = [&] { return stopped_.load(std::memory_order_acquire) || count_ < kMaxPending; };
-    if (!room()) {
-        const uint64_t t0 = profile_ns();
-        full_ = true;
-        space_cv_.wait(lk, room);
-        full_ = false;
-        g_wait_ns.fetch_add(profile_ns() - t0, std::memory_order_relaxed);
-    }
-    if (stopped_.load(std::memory_order_acquire)) return;
-    if (ev.kind == EventKind::Present) ++queued_presents_;
-    ring_[tail_] = std::move(ev);
-    tail_ = (tail_ + 1) % kMaxPending;
-    count_ += 1;
-    in_ring_.store(count_, std::memory_order_release);
-    enqueued_.store(enqueued_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-    if (sleeping_) {
-        sleeping_ = false;
-        lk.unlock();
-        cv_.notify_one();
-    }
+    if (!open_) open_group();
+    const bool present = ev.kind == EventKind::Present;
+    open_->events[open_->count++] = std::move(ev);
+    if (present || open_->count == EventGroup::kSize) publish(present);
 }
 
 void FrameQueue::flush() {
-    if (!grouped_) return;
-    std::unique_lock<std::mutex> lk(mu_);
-    publish();
-    // Not worth waking for a few draws: more follow, and the renderer looks by itself every millisecond.
-    if (sleeping_ && count_ >= 16) {
-        sleeping_ = false;
-        lk.unlock();
-        cv_.notify_one();
-    }
+    if (open_ && open_->count) publish(false);
 }
 
 void FrameQueue::push_draw(std::vector<GxVertex>& verts) {
-    if (!verts.empty()) {  // the GPU transforms the others from their mesh
-        (dropping_ ? spill_ : ring_[(tail_ + grouped_) % kMaxPending]).verts.swap(verts);
-        if (!spare_.empty()) {
-            verts.swap(spare_.back());
-            spare_.pop_back();
-        }
-    }
-    if (++grouped_ == kGroup) flush();
+    auto& own = open_->events[open_->count].verts;
+    own.clear();
+    if (!verts.empty()) own.swap(verts);  // the GPU transforms the others from their mesh
+    if (++open_->count == EventGroup::kSize) publish(false);
 }
 
-bool FrameQueue::take(std::vector<Event>& out) {
-    std::unique_lock<std::mutex> lk(mu_);
-    if (count_ == 0) return false;
-    // Take a bounded batch so the guest thread does not wait on the lock while
-    // the renderer moves a whole frame's events (600+ byte state each).
-    size_t n = 0;
-    while (count_ != 0 && n < 128) {
-        Event& front = ring_[head_];
-        if (front.kind == EventKind::Present) {
+bool FrameQueue::take(std::vector<EventGroup*>& out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (ready_.empty()) return false;
+    for (int n = 0; n < 2 && !ready_.empty(); n++) {
+        EventGroup* const group = ready_.front();
+        ready_.pop_front();
+        queued_ -= group->count;
+        if (group->present) {
             // Count completed frames, not draws. A single large scene can fill
-            // this ring by itself. Leave the newest two frames intact.
+            // the queue by itself. Leave the newest two frames intact.
+            Event& last = group->events[group->count - 1];
             --queued_presents_;
-            front.omit_swap = queued_presents_ >= 2 && consecutive_omitted_ < 2;
-            consecutive_omitted_ = front.omit_swap ? consecutive_omitted_ + 1 : 0;
+            last.omit_swap = queued_presents_ >= 2 && consecutive_omitted_ < 2;
+            consecutive_omitted_ = last.omit_swap ? consecutive_omitted_ + 1 : 0;
         }
-        out.push_back(std::move(front));
-        head_ = (head_ + 1) % kMaxPending;
-        count_ -= 1;
-        n += 1;
+        out.push_back(group);
     }
-    in_ring_.store(count_, std::memory_order_release);
-    const bool full = full_;
-    lk.unlock();
-    if (full) space_cv_.notify_all();
     return true;
 }
 
-void FrameQueue::recycle(std::vector<Event>& evs) {
-    // Release shared snapshots and map packets outside the producer lock.
-    for (auto& e : evs) {
-        for (auto& snap : e.snap) snap.reset();
-        e.map.reset();
-        e.setup.reset();
-        e.state.reset();
-    }
+void FrameQueue::recycle(std::vector<EventGroup*>& groups) {
+    if (groups.empty()) return;
+    bool full;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        for (auto& e : evs) {
-            if (free_.size() == kMaxPending) break;
-            if (e.verts.capacity()) {
-                e.verts.clear();
-                free_.push_back(std::move(e.verts));
-            }
-        }
+        for (EventGroup* group : groups) pending_ -= group->count;
+        returned_.insert(returned_.end(), groups.begin(), groups.end());
+        full = full_;
     }
-    evs.clear();
+    groups.clear();
+    if (full) space_cv_.notify_all();
 }
 
 void FrameQueue::wait(int timeout_ms) {
     std::unique_lock<std::mutex> lk(mu_);
     sleeping_ = true;
     cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
-                 [&] { return count_ != 0 || stopped_.load(std::memory_order_acquire); });
+                 [&] { return !ready_.empty() || stopped_.load(std::memory_order_acquire); });
     sleeping_ = false;
 }
 
@@ -1052,7 +1023,7 @@ void FrameQueue::stop() {
 
 size_t FrameQueue::pending() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return count_;
+    return queued_;
 }
 
 std::unique_ptr<GxSink> make_frame_sink(std::shared_ptr<FrameQueue> queue) {

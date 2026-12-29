@@ -483,7 +483,7 @@ void TexturePack::open(const char* folder) {
     log_printf("textures: %u textures found in %u ms\n", files(),
                unsigned((fepor::rt::profile_ns() - start) / 1'000'000));
     thread_ = std::thread([this] {
-        fepor::rt::pin_thread("textures", 2, 0x3b);
+        fepor::rt::pin_thread("textures", fepor::rt::help_core(2), 0x3b);
         run();
     });
 }

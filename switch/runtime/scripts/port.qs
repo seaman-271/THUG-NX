@@ -123,6 +123,7 @@ script port_autosave_now
  if not LaunchScriptDebugger has_file
   GetCustomSkaterName
   AppendDigitsToFilenameUntilNoClash file_type = optionsandpros filename = %display_name max_chars = 15
+  EnableReset ; that script turns it off for the menus, and without it no music and no voice starts
   %quick_name = %filename
  endif
  port_corner_text
@@ -158,33 +159,48 @@ script port_autosave_goal
 endscript
 script goal_cam_anim_post_success
  port_goal_cam_anim_post_success <...>
+ LaunchScriptDebugger save_unasked
  KillSpawnedScript name = port_autosave_goal
  SpawnScript port_autosave_goal
 endscript
 
+; After the last save was loaded at the start: always the main menu, never the level of the story.
+script career_autoload_launch_current_level
+ memcard_menus_cleanup
+ ResetAbortAndDoneScripts
+ if not GetGlobalFlag flag = SOUNDS_SONGORDER_RANDOM
+  PlaySongsInOrder
+ else
+  PlaySongsRandomly
+ endif
+ change show_career_startup_menu = 0
+ Goto back_to_main_menu2
+endscript
+
+; "Do you want to save now?" between chapters: the answer counts, nothing is saved by itself after it.
+script goal_want_to_save
+ LaunchScriptDebugger save_asked
+ KillSpawnedScript name = port_autosave_goal
+ port_goal_want_to_save <...>
+endscript
+
 script change_level
  port_autosave_now at_once
- Goto port_change_level params = <...>
+ LaunchScriptDebugger save_unasked
+ port_change_level <...>
 endscript
 
-; "Do you want to save now?" between chapters. The scripts wait for its event, at the earliest from this frame on.
-script goal_want_to_save
- if LaunchScriptDebugger autosave_on
-  SpawnScript port_autosave_chapter
-  return
+; The options without "Camera Angle": Minus changes it while playing.
+script make_theme_menu_item
+ if GotParam id
+  if ChecksumEquals a = %id b = menu_camera
+   return
+  endif
  endif
- Goto port_goal_want_to_save params = <...>
-endscript
-script port_autosave_chapter
- GoalManager_SetCanStartGoal 0
- wait 15 gameframes
- port_autosave_now
- wait 15 gameframes
- GoalManager_SetCanStartGoal 1
- FireEvent type = goal_wait_for_save
+ port_make_theme_menu_item <...>
 endscript
 
-; ---- The keyboard of the console, on top of the game's own ----
+; ---- The keyboard of the console ----
 
 script create_onscreen_keyboard text = '' keyboard_title = 'KEYBOARD' max_length = 20 min_length = 0
  port_create_onscreen_keyboard <...>
@@ -194,8 +210,22 @@ script create_onscreen_keyboard text = '' keyboard_title = 'KEYBOARD' max_length
   %plain = any
  endif
  if LaunchScriptDebugger keyboard_open %plain text = %text title = %keyboard_title max_length = %max_length min_length = %min_length
+  port_keyboard_show hide = hide
   KillSpawnedScript name = port_keyboard
   SpawnScript port_keyboard params = <...>
+ endif
+endscript
+; The game's own keyboard stays behind the console's: it keeps the text, and is there if the console has none.
+script port_keyboard_show
+ if ScreenElementExists id = keyboard_bg_anchor
+  %anchor = keyboard_bg_anchor
+ else
+  %anchor = keyboard_anchor
+ endif
+ if GotParam hide
+  SetScreenElementProps id = %anchor hide
+ else
+  SetScreenElementProps id = %anchor unhide
  endif
 endscript
 script port_keyboard
@@ -216,5 +246,14 @@ script port_keyboard
   if LaunchScriptDebugger keyboard_cancelled
    Goto generic_menu_pad_back params = { callback = %keyboard_cancel_script %keyboard_cancel_params }
   endif
+ endif
+ if LaunchScriptDebugger keyboard_failed
+  port_keyboard_show
+  return
+ endif
+ ; a text is needed here: ask again
+ wait 1 gameframe
+ if ScreenElementExists id = keyboard_current_string
+  Goto create_onscreen_keyboard params = <...>
  endif
 endscript

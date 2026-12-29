@@ -143,7 +143,7 @@ struct Dsp::Impl {
         return on;
     }
     void work() {
-        pin_thread("sound mixer", 2, 0x2B);  // before the renderer: the GX decoder needs core 1 for itself
+        pin_thread("sound mixer", help_core(2), 0x2B);  // before the renderer: the GX decoder needs core 1 for itself
         std::unique_lock lock(job_lock);
         for (;;) {
             job_change.wait(lock, [&] { return stop || job.load(std::memory_order_relaxed) == kQueued; });

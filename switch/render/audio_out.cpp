@@ -93,7 +93,7 @@ void AudioOut::push(uint32_t rate, const int16_t* samples, size_t count) {
 
 void* AudioOut::pump_thread(void* self) {
     AudioOut* a = (AudioOut*)self;
-    fepor::rt::pin_thread("audio pump", 1, 0x2c);
+    fepor::rt::pin_thread("audio pump", fepor::rt::help_core(1), 0x2c);
     while (!a->stop_.load(std::memory_order_acquire)) {
         a->pump_once();
         svcSleepThread(2'000'000ULL);  // 2 ms: well below the 10.7 ms output buffer

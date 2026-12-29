@@ -69,17 +69,14 @@ bool adds_light(const fepor::rt::Event& ev) {
     if ((test & 0x3f0000) != kAlways && (test & 0xff00ff) != kAboveZero) return false;
     const unsigned map = stage.texmap & 7;
     const GxTextureDesc& tex = st.textures[map];
-    const TexSnap* picture = ev.snap[map].get();
+    const TexSnap* picture = ev.snap[map];
     return picture && ev.efb_tex[map] < 0 && !picture->tiled_i8 && picture->w >= 8 && picture->h >= 8 &&
            picture->w <= 256 && picture->h <= 256 && picture->rgba.size() >= size_t(picture->w) * picture->h * 4 &&
            tex.uv_s == 1.f && tex.uv_t == 1.f;
 }
 
 bool same_state(const GxRenderState& a, const GxRenderState& b) {
-    if (a.serial == b.serial) return true;
-    constexpr size_t after = sizeof a.serial;
-    return !std::memcmp(reinterpret_cast<const char*>(&a) + after, reinterpret_cast<const char*>(&b) + after,
-                        sizeof a - after);
+    return a.serial == b.serial || a.same_used(b);
 }
 
 }  // namespace
@@ -144,7 +141,7 @@ bool GlowRun::take(const Event& ev) {
     return true;
 }
 
-GlowRun::Glow& GlowRun::glow_of(const std::shared_ptr<const TexSnap>& picture) {
+GlowRun::Glow& GlowRun::glow_of(const TexSnap* picture) {
     if (glows_.size() > 32 && !glows_.count(picture->uid)) glows_.clear();
     Glow& glow = glows_[picture->uid];
     if (!glow.picture) {
@@ -152,7 +149,7 @@ GlowRun::Glow& GlowRun::glow_of(const std::shared_ptr<const TexSnap>& picture) {
         for (size_t i = 0; i < size_t(picture->w) * picture->h * 4; i++) most[i & 3] = std::max(most[i & 3], picture->rgba[i]);
         glow.most = times_alpha(most);
     }
-    glow.picture = picture;
+    glow.picture = picture->shared_from_this();
     return glow;
 }
 

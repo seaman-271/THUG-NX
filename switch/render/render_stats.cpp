@@ -78,13 +78,16 @@ void Renderer::poll_stats(bool force) {
         "%llu tex resets, %llu copy clobbers, %llu skipped, %llu multi-stage draws, queue %zu, "
         "paths %llu/%llu/%llu/%llu, tev %llu, copy fp miss %llu, spec %llu/%llu\n",
         seconds > 0 ? (double)stats_.presents / seconds : 0.0, (ull)stats_.draws, (ull)stats_.copies,
-        (unsigned)texImages_, (ull)stats_.newTextures, (ull)stats_.texHits, (unsigned)(nextDesc_ - kDescTexBase),
+        (unsigned)texImages_, (ull)stats_.newTextures, (ull)stats_.texHits, (unsigned)(nextDesc_ - kDescTexBase - freeDescs_.size()),
         (ull)texResets_, (ull)copyClobbers_, (ull)skippedDraws_, (ull)stats_.multiStageDraws,
         queue_ ? queue_->pending() : (size_t)0, (ull)byKind[kFast], (ull)byKind[kOneStage], (ull)byKind[kShadow],
         (ull)byKind[kGeneric], (ull)tevDraws, (ull)fepor::rt::frame_queue_copy_fp_misses_and_reset(),
         (ull)stats_.specDraws, (ull)stats_.specMisses);
     uint64_t looked[3];
     fepor::rt::frame_queue_hash_stats_and_reset(looked);
+    if (const FilmPace& f = filmPace_; f.early + f.good + f.late + f.gaps)
+        log_printf("film: pictures after 2 refreshes %u, sooner %u, after 3 %u, later %u\n", f.good, f.early, f.late, f.gaps);
+    filmPace_ = FilmPace{filmPace_.picture, filmPace_.tick};
     log_printf("memory-v1: %llu MB of textures unchanged, %llu MB looked at, %llu changed without a word\n",
                (ull)(looked[0] >> 20), (ull)(looked[1] >> 20), (ull)looked[2]);
     fepor::rt::DiscStats& disc = fepor::rt::g_disc_stats;
@@ -162,7 +165,9 @@ void Renderer::log_guest_sites() {
 void Renderer::log_draw_paths() {
     if (const GlowRun::Report glow = glow_.take_report(); glow.sprites)
         log_printf("glow: %u sprites, %u left out\n", glow.sprites, glow.dropped);
-    log_printf("map gpu: %u draws, %u reused\n", (unsigned)stats_.mapDraws, (unsigned)stats_.mapReused);
+    log_printf("map gpu: %u draws, %u reused, %u from the store, %u put there; it has %u KB, %u meshes\n", (unsigned)stats_.mapDraws,
+               (unsigned)stats_.mapReused, (unsigned)stats_.mapStored, (unsigned)stats_.mapPlaced, meshStore_.used() / 1024,
+               (unsigned)meshStore_.meshes());
     log_printf("join: %llu draws joined into %llu; new draw for state %llu, matrices %llu, texture %llu, other %llu\n",
                (ull)stats_.joined, (ull)stats_.runs, (ull)stats_.cutState, (ull)stats_.cutSetup, (ull)stats_.cutTexture,
                (ull)stats_.cutOther);
@@ -185,19 +190,19 @@ static unsigned clock_mhz(PcvModuleId module) {
     return hz / 1'000'000;
 }
 
-static void log_clocks(bool docked, unsigned width, unsigned height) {
+static void log_clocks(bool docked, unsigned width, unsigned height, bool rests) {
     unsigned cpu = 0, gpu = 0, memory = 0;
     if (hosversionAtLeast(8, 0, 0) && R_SUCCEEDED(clkrstInitialize())) {
         cpu = clock_mhz(PcvModuleId_CpuBus), gpu = clock_mhz(PcvModuleId_GPU), memory = clock_mhz(PcvModuleId_EMC);
         clkrstExit();
     }
     const MenuState& m = menu_state();
-    log_printf("clocks: %s, CPU %u, GPU %u, memory %u MHz; picture %ux%u, SMAA %d, anisotropy %d, textures %d\n",
-               docked ? "docked" : "handheld", cpu, gpu, memory, width, height, m.smaa.load(), m.aniso.load(), m.custom.load());
+    log_printf("clocks: %s, CPU %u, GPU %u, memory %u MHz; picture %ux%u, SMAA %d%s, anisotropy %d, textures %d\n",
+               docked ? "docked" : "handheld", cpu, gpu, memory, width, height, m.smaa.load(), rests ? " (rests)" : "", m.aniso.load(), m.custom.load());
 }
 
 void Renderer::log_gpu_timing() {
-    log_clocks(docked(), efbW_, efbH_);
+    log_clocks(docked(), unsigned(grid().w), unsigned(grid().h), smaaRests_);
     if (stats_.longestFence)
         log_printf("dialogue-v5: safe peak fence %.2f ms\n", ms(armTicksToNs(stats_.longestFence)));
     if (!stats_.gpuFrames && !stats_.gpuSplit) return;

@@ -18,7 +18,7 @@ using fepor::rt::log_printf;
 
 namespace {
 
-constexpr uint32_t kMapStride = MeshInfo::kVertexBytes;
+constexpr uint32_t kPacket = MeshInfo::kVertexBytes;  // map.vert: one for each vertex, or two (MapMesh::twice)
 
 uint32_t align16(uint32_t bytes) { return (bytes + 15) & ~15u; }
 
@@ -82,25 +82,90 @@ bool Renderer::clip_scissor(DrawCall& d) const {
     return d.pixelLeft <= d.pixelRight && d.pixelTop <= d.pixelBottom;
 }
 
+// Quads become two triangles each.
+static const uint8_t* triangles_of(const DrawCall& d, uint8_t* triangles) {
+    const uint8_t* const src = d.map->bytes[0];
+    if (d.ev.prim != GxPrim::Quads) return src;
+    size_t to = 0;
+    for (size_t quad = 0; quad + 3 < d.map->count; quad += 4)
+        for (int corner : {0, 1, 2, 0, 2, 3}) std::memcpy(triangles + d.stride * to++, src + d.stride * (quad + corner), d.stride);
+    return triangles;
+}
+
+// Only map and battle scenery. The layout checks need to see the shadows and the draws that show an EFB copy.
+bool Renderer::hidden(const DrawCall& d, const MeshInfo& mesh) const {
+    const uint32_t stages = d.traits.stages;
+    const bool scenery = d.st.perspective && (stages >= 3 || (!d.traits.shadow && d.ev.efb_tex[0] < 0));
+    return scenery && mesh.outside(d.setup->u, d.st.viewport, d.left, d.top, d.right, d.bottom);
+}
+
+// Where the mesh of this draw is in the store. Null when it is not, or not yet.
+StoredMesh* Renderer::stored_mesh(const DrawCall& d) {
+    if (!storeMem_) return nullptr;
+    const uint32_t count = uint32_t(d.vertexCount);
+    if (StoredMesh* const known = meshStore_.find(d.map->id)) return known->count == count && known->prim == d.ev.prim ? known : nullptr;
+    if (!count || !meshStore_.lasts(d.map->id)) return nullptr;
+    const uint32_t bytes = d.vertex_bytes();
+    const bool measured = count <= MeshInfo::kMaxVertices && !d.map->twice && in_triangles(d.prim);
+    uint32_t offset;
+    if (!meshStore_.place(bytes + (measured ? 2 * count : 0), offset)) return nullptr;
+    StoredMesh* const mesh = meshStore_.add(d.map->id);
+    if (!mesh) return nullptr;
+    mesh->offset = offset;
+    uint8_t triangles[fepor::rt::MapMesh::limit * 6 / 4 * 2 * kPacket];
+    const uint8_t* const src = triangles_of(d, triangles);
+    uint8_t* const dst = storeCpu_ + mesh->offset;
+    std::memcpy(dst, src, bytes);
+    if (measured) {
+        uint16_t indices[MeshInfo::kMaxVertices];
+        mesh->info.build(src, count, indices, d.setup->u.nm[0][3] == 0.f);
+        mesh->info.count = count;
+        mesh->indexed = count >= 12 && mesh->info.worth_indexing();
+        if (mesh->indexed) std::memcpy(dst + bytes, indices, 2 * count);
+    }
+    mesh->measured = measured;
+    mesh->prim = d.ev.prim;
+    mesh->count = count;
+    ++stats_.mapPlaced;
+    return mesh;
+}
+
 // Packed vertices that map.vert transforms. The slot keeps them from frame to
 // frame, with what is known about the mesh. Returns false when the whole draw
 // is outside the scissor.
 bool Renderer::upload_map_vertices(Slot& s, DrawCall& d) {
     ++stats_.mapDraws;
-    const uint8_t (*src)[kMapStride] = d.map->bytes.get();
-    uint8_t triangles[fepor::rt::MapMesh::limit * 6 / 4][kMapStride];
-    if (d.ev.prim == GxPrim::Quads) {
-        size_t to = 0;
-        for (size_t quad = 0; quad + 3 < d.map->count; quad += 4)
-            for (int corner : {0, 1, 2, 0, 2, 3}) std::memcpy(triangles[to++], src[quad + corner], kMapStride);
-        src = triangles;
+    if (const StoredMesh* const kept = d.map->id ? stored_mesh(d) : nullptr) {
+        ++stats_.mapStored;
+        d.stored = true;
+        d.vertexCpu = storeCpu_ + kept->offset;
+        d.vertexAddr = storeGpu_ + kept->offset;
+        const bool counted = kept->measured && kept->count >= 12;
+        if (counted) {
+            stats_.meshInput += kept->count;
+            if (hidden(d, kept->info)) {
+                ++stats_.meshRejected;
+                stats_.meshHidden += kept->count;
+                return false;
+            }
+        }
+        if (kept->indexed) {
+            d.indexed = true;
+            ++stats_.meshIndexed;
+            stats_.meshRepeated += kept->count - kept->info.unique;
+        }
+        add_marks(d, counted ? &kept->info : nullptr);
+        return true;
     }
+    const uint32_t stride = d.stride;
+    uint8_t triangles[fepor::rt::MapMesh::limit * 6 / 4 * 2 * kPacket];
+    const uint8_t* const src = triangles_of(d, triangles);
     const uint32_t count = uint32_t(d.vertexCount), bytes = d.vertex_bytes();
     const bool mesh =
-        count >= 12 && count <= MeshInfo::kMaxVertices &&
-        (d.prim == DkPrimitive_TriangleStrip || d.prim == DkPrimitive_Triangles || d.prim == DkPrimitive_TriangleFan);
+        count >= 12 && count <= MeshInfo::kMaxVertices && !d.map->twice &&
+        in_triangles(d.prim);
     // With room for indices, in whole vertices: finish_run() counts from an earlier draw.
-    const uint32_t total = (bytes + (mesh ? count * 2 : 0u) + kMapStride - 1) / kMapStride * kMapStride;
+    const uint32_t total = (bytes + (mesh ? count * 2 : 0u) + stride - 1) / stride * stride;
     if (s.mapUsed + total > kMapSize) {
         add_marks(d, nullptr);
         std::memcpy(s.cpu + kVtxOff + s.vtxUsed, src, bytes);
@@ -111,6 +176,7 @@ bool Renderer::upload_map_vertices(Slot& s, DrawCall& d) {
     const uint32_t offset = s.mapUsed;
     uint8_t* dst = s.cpu + kMapOff + offset;
     d.vertexAddr = s.gpu + kMapOff + offset;
+    d.vertexCpu = dst;
     // The slot's memory still has what the same draw of its last frame put here.
     const MeshInfo* const last = mesh && s.meshNumber < s.meshCache.size() ? &s.meshCache[s.meshNumber] : nullptr;
     const bool known_same = last && d.map->id && last->mesh == d.map->id && last->prim == d.ev.prim &&
@@ -127,7 +193,7 @@ bool Renderer::upload_map_vertices(Slot& s, DrawCall& d) {
             same && info.generation + 1 == s.meshGeneration && info.offset == offset && info.count == count;
         if (!current) {
             uint16_t indices[MeshInfo::kMaxVertices];
-            info.build(src[0], count, indices, d.setup->u.nm[0][3] == 0.f);
+            info.build(src, count, indices, d.setup->u.nm[0][3] == 0.f);
             info.offset = offset;
             info.count = count;
             if (info.worth_indexing()) {
@@ -139,11 +205,7 @@ bool Renderer::upload_map_vertices(Slot& s, DrawCall& d) {
         info.mesh = d.map->id;
         info.prim = d.ev.prim;
         stats_.meshInput += count;
-        // Only map and battle scenery. The layout checks need to see the
-        // shadows and the draws that show an EFB copy.
-        const uint32_t stages = d.traits.stages;
-        const bool scenery = d.st.perspective && (stages >= 3 || (!d.traits.shadow && d.ev.efb_tex[0] < 0));
-        visible = !(scenery && info.outside(d.setup->u, d.st.viewport, d.left, d.top, d.right, d.bottom));
+        visible = !hidden(d, info);
         known = &info;
         if (!visible) {
             ++stats_.meshRejected;
@@ -185,9 +247,9 @@ static uint32_t mip_levels_for(const GxTextureDesc& tex) {
 // A movie is drawn as one quad with its Y, U and V planes as I8 textures.
 bool Renderer::is_movie_plane(const DrawCall& d, int map) const {
     if (map > 2 || d.ev.used_tex != 7 || (d.traits.stages != 5 && d.traits.stages != 6) || d.st.textures[map].format != kGxI8) return false;
-    const TexSnap* picture = d.ev.snap[map].get();
+    const TexSnap* picture = d.ev.snap[map];
     if (!picture) return false;
-    const TexSnap* luma = d.ev.snap[0].get();
+    const TexSnap* luma = d.ev.snap[0];
     const uint32_t part = map ? 2 : 1;  // colour has half the resolution
     return luma && luma->tiled_i8 && picture->w * part == luma->w && picture->h * part == luma->h;
 }
@@ -229,10 +291,10 @@ bool Renderer::choose_texture(DrawCall& d, int map) {
     }
 
     const bool movie = is_movie_plane(d, map);
-    if (movie && map == 0) d.movie = true;
+    if (movie && map == 0) d.movie = true, scene_.film = ev.snap[0]->uid;
     const bool mipmaps = !d.sharp && !uiSprite && !movie;
     const uint32_t levels = mipmaps ? mip_levels_for(tex) : 1;
-    const uint32_t image = gpu_texture(ev.snap[map], movie ? map : -1, levels);
+    const uint32_t image = gpu_texture(ev.snap[map], movie ? map : -1, levels, tex.wrap_s == 0, tex.wrap_t == 0);
     uint32_t sampler = sampler_id(d.mirrorS ? 2 : tex.wrap_s, tex.wrap_t, linear);
     if (descLevels_[image] & kReplaced) {  // of any size, so the game's filter does not fit
         const uint32_t anisotropy = d.flat() ? 0 : uint32_t(menu_state().aniso.load(std::memory_order_relaxed));
@@ -354,7 +416,13 @@ void Renderer::correct_viewport(DrawCall& d) {
 static VertUbo vertex_block(const DrawCall& d) {
     VertUbo block{};
     std::memcpy(block.viewport, d.viewport, sizeof block.viewport);
-    block.efb[0] = 0.5f * float(fepor::rt::kEfbW);
+    // Clip space of the GX viewport to that of the EFB; guest pixels map across its width and 264 * 2 lines.
+    constexpr float kHalfWidth = 0.5f * float(fepor::rt::kEfbW), kHalfHeight = 264.f;
+    const float* const vp = block.viewport;
+    block.efb[0] = .5f * vp[2] / kHalfWidth;
+    block.efb[1] = (vp[0] + .5f * vp[2]) / kHalfWidth - 1.f;
+    block.efb[2] = .5f * vp[3] / kHalfHeight;
+    block.efb[3] = 1.f - (vp[1] + .5f * vp[3]) / kHalfHeight;
     block.pick[0] = float(d.uvPick);
     if (!d.fogged()) return block;
     const fepor::rt::GxFog& fog = d.st.fog;
@@ -651,7 +719,7 @@ static DkVtxAttribState attribute(uint32_t offset, DkVtxAttribSize size, DkVtxAt
     return a;
 }
 
-// Packed map vertices are six groups of four bytes. The others have a
+// Packed map vertices are six groups of four bytes, or nine and some padding. The others have a
 // position, two colours and the coordinate sets the draw uses.
 void Renderer::bind_vertex_layout(Slot& s, const DrawCall& d) {
     const uint32_t nuv = d.traits.nuv;
@@ -659,7 +727,7 @@ void Renderer::bind_vertex_layout(Slot& s, const DrawCall& d) {
     // the stage samples takes the place of the first one.
     const bool pickUv = !d.map && d.fogged() && d.one_stage_kind() && d.uvPick < nuv;
     const uint32_t firstUv = pickUv ? d.uvPick : 0;
-    const uint32_t layout = d.map ? 0x100u : nuv | firstUv << 4;
+    const uint32_t layout = d.map ? (d.map->twice ? 0x101u : 0x100u) : nuv | firstUv << 4;
     if (s.hasLayout && s.boundLayout == layout && s.boundStride == d.stride) return;
     constexpr int kAttributes = 11;
     DkVtxAttribState attributes[kAttributes];
@@ -668,6 +736,8 @@ void Renderer::bind_vertex_layout(Slot& s, const DrawCall& d) {
         for (int i = 0; i < 6; i++)
             attributes[i] =
                 attribute(4 * i, DkVtxAttribSize_4x8, i == 3 ? DkVtxAttribType_Unorm : DkVtxAttribType_Uint);
+        for (int i = 6; i < 9; i++)
+            attributes[i] = attribute(d.map->twice ? 4 * i : 0, DkVtxAttribSize_4x8, DkVtxAttribType_Uint, !d.map->twice);
     } else {
         attributes[0] = attribute(0, DkVtxAttribSize_4x32, DkVtxAttribType_Float);
         attributes[1] = attribute(16, DkVtxAttribSize_4x8, DkVtxAttribType_Unorm);
@@ -720,7 +790,7 @@ bool Renderer::emit(DrawCall& d) {
     const uint32_t stages = d.traits.stages;
     if (d.traits.shadow) scene_.outline = true;
     if (d.limited && d.limit.left > d.limit.right) return true;
-    d.stride = d.map ? kMapStride : 24u + 12u * d.traits.nuv;
+    d.stride = d.map ? (d.map->twice ? 2 * kPacket : kPacket) : 24u + 12u * d.traits.nuv;
     if (d.vertexCount * d.stride > kVtxSize - 16) return true;
     if (!reserve(d.map ? 3072 : 2304, align16(d.vertex_bytes()))) {
         skippedDraws_++;

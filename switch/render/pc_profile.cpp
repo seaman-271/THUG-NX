@@ -16,8 +16,8 @@ extern "C" char _start;
 
 namespace fepor_nx {
 namespace {
-constexpr int kThreads = 3;
-constexpr const char* kNames[kThreads] = {"guest", "gx worker", "renderer"};
+constexpr int kThreads = 4;
+constexpr const char* kNames[kThreads] = {"guest", "gx worker", "renderer", "gx helper"};
 constexpr uint32_t kMost = 2048;
 uint32_t places[kThreads][kMost];
 std::atomic<bool> running{false};
@@ -48,7 +48,7 @@ void write_out(int t, uint32_t n) {
 }
 
 void run() {
-    fepor::rt::pin_thread("profiler", 1, 0x2b);
+    fepor::rt::pin_thread("profiler", fepor::rt::help_core(1), 0x2b);
     uint32_t counts[kThreads]{};
     static ThreadContext context;
     for (uint32_t turn = 0; running.load(std::memory_order_relaxed); ++turn) {

@@ -503,6 +503,17 @@ TexView SoftwareRenderer::texture_image(const GxTextureDesc& d, const uint8_t* r
         }
     }
     const size_t size = image_size(d.format, d.width, d.height);
+    if (const uint8_t* film = film_copy(d.addr, size)) {
+        const uint64_t key = d.addr ^ fnv1a(film, size);
+        auto it = tex_cache_.find(key);
+        if (it == tex_cache_.end()) {
+            std::vector<uint8_t> rgba;
+            decode_texture(d.format, d.width, d.height, film, size, nullptr, d.tlut_format, rgba);
+            cache_bytes_ += rgba.size();
+            it = tex_cache_.emplace(key, std::move(rgba)).first;
+        }
+        return TexView{it->second.data(), d.width, d.height};
+    }
     if (a > kRamLimit || size > kRamLimit - a) return TexView{white_.data(), 1, 1};
 
     // palette lookup: exact TMEM offset, else nearest below it, else any loaded table
@@ -829,7 +840,7 @@ void SoftwareRenderer::on_draw(GxDrawCall& d, const uint8_t* ram, const GxTluts&
     if (frame_ < dump_from_) return;
     if (dump_level_ && !level_start.load(std::memory_order_relaxed)) return;
     if (cache_bytes_ > kTexCacheLimit) clear_tex_cache();
-    const GxRenderState& s = d.state;
+    const GxRenderState& s = *d.state;
     // Texture images are keyed by texmap; UV interpolation is keyed by texcoord.
     bool used_tex[8] = {}, used_uv[8] = {};
     const uint32_t stages = std::min<uint32_t>(s.num_tev_stages, 16);

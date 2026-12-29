@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Game textures on the GPU. Images are only added; when their memory or the
-// descriptors run out, everything is dropped and loaded again as needed.
+// Game textures on the GPU. When their memory or the descriptors run low, those that were not
+// drawn for a while make room (make_room). Only a new choice in the settings drops everything.
+#include <algorithm>
 #include <cstring>
+#include <iterator>
 
 #include "button_pictures.h"
 #include "fepor/tex.h"
@@ -28,10 +30,15 @@ void Renderer::reset_textures() {
     texMap_.clear();
     std::memset(texUidKey_, 0, sizeof texUidKey_);
     std::memset(descLevels_, 0, sizeof descLevels_);
+    std::memset(descEdges_, 0, sizeof descEdges_);
     for (auto& planes : planes_)
         for (MoviePlane& plane : planes) plane = {};
-    imgPool_.used = 0;
     nextDesc_ = kDescTexBase;
+    std::fill(std::begin(owned_), std::end(owned_), OwnedImage{});
+    freeRanges_.assign(1, FreeRange{0, imgPool_.size});
+    freeBytes_ = imgPool_.size;
+    freeDescs_.clear();
+    nextRoomCheck_ = 0;
     needTexReset_ = false;
     texImages_ = 0;
     texRun_.serial = 0;
@@ -44,6 +51,85 @@ void Renderer::reset_textures() {
 
 static uint32_t uid_slot(uint64_t uid) { return (uint32_t)(uid * 2654435761u) & 255u; }
 
+void Renderer::free_image(uint32_t id) {
+    OwnedImage& image = owned_[id];
+    if (!image.size) return;
+    for (auto& planes : planes_)
+        for (MoviePlane& plane : planes)
+            if (plane.id == id) plane = {};
+    const auto it = texMap_.find(image.uid);
+    if (it != texMap_.end() && it->second.desc == id) texMap_.erase(it);
+    const uint32_t slot = uid_slot(image.uid);
+    if (texUidKey_[slot] == image.uid && texUidDesc_[slot] == id) texUidKey_[slot] = 0;
+    if (descLevels_[id] & kReplaced) replacedBytes_ -= image.size;
+    descLevels_[id] = descEdges_[id] = 0;
+    freeBytes_ += image.size;
+    auto next = std::lower_bound(freeRanges_.begin(), freeRanges_.end(), image.offset,
+                                 [](const FreeRange& r, uint32_t offset) { return r.offset < offset; });
+    if (next != freeRanges_.begin() && std::prev(next)->offset + std::prev(next)->size == image.offset) {
+        --next;
+        next->size += image.size;
+    } else next = freeRanges_.insert(next, FreeRange{image.offset, image.size});
+    if (const auto after = std::next(next); after != freeRanges_.end() && next->offset + next->size == after->offset) {
+        next->size += after->size;
+        freeRanges_.erase(after);
+    }
+    freeDescs_.push_back(id);
+    image = OwnedImage{};
+    texImages_--;
+    evicted_++;
+}
+
+// unused must be more than the frames the GPU may still be busy with.
+void Renderer::make_room(uint32_t unused) {
+    constexpr uint32_t kLowDescs = 1000, kGoodDescs = 1800;
+    constexpr uint64_t kLowBytes = 96u << 20, kGoodBytes = 176u << 20;
+    const auto descs = [&] { return kMaxImageDescs - nextDesc_ + uint32_t(freeDescs_.size()); };
+    const bool must = unused < 120;  // a texture found no place, in the middle of a frame
+    if (!must && descs() >= kLowDescs && freeBytes_ >= kLowBytes) return;
+    nextRoomCheck_ = framesSinceReset_ + 30;
+    std::vector<uint32_t> old;
+    for (uint32_t id = kDescTexBase; id < nextDesc_; id++)
+        if (owned_[id].size && framesSinceReset_ > owned_[id].used + unused) old.push_back(id);
+    std::sort(old.begin(), old.end(), [&](uint32_t a, uint32_t b) { return owned_[a].used < owned_[b].used; });
+    uint32_t gone = 0;
+    for (const uint32_t id : old) {
+        if (descs() >= kGoodDescs && freeBytes_ >= kGoodBytes && (!must || gone >= 200)) break;
+        free_image(id);
+        gone++;
+    }
+}
+
+bool Renderer::new_image(uint64_t size, uint64_t align, uint32_t& id, uint32_t& offset) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (nextDesc_ < kMaxImageDescs || !freeDescs_.empty()) {
+            for (size_t i = 0; i < freeRanges_.size(); i++) {
+                FreeRange& r = freeRanges_[i];
+                const uint64_t start = (r.offset + align - 1) / align * align, lost = start - r.offset;
+                if (lost + size > r.size) continue;
+                // What the alignment skips goes with the image.
+                offset = uint32_t(start);
+                if (freeDescs_.empty()) id = nextDesc_++;
+                else id = freeDescs_.back(), freeDescs_.pop_back();
+                const uint32_t taken = uint32_t(lost + size);
+                owned_[id] = OwnedImage{0, r.offset, taken, framesSinceReset_};
+                freeBytes_ -= taken;
+                r.offset += taken, r.size -= taken;
+                if (!r.size) freeRanges_.erase(freeRanges_.begin() + ptrdiff_t(i));
+                texImages_++;
+                return true;
+            }
+        }
+        if (!attempt) make_room(kFrames + 4);
+    }
+    if (framesSinceReset_ > 1200) needTexReset_ = true;
+    if (!warnedImages_) {
+        warnedImages_ = true;
+        log_printf("render: no room for a texture of %u KB (%u images, %u KB free)\n", unsigned(size >> 10), unsigned(texImages_), unsigned(freeBytes_ >> 10));
+    }
+    return false;
+}
+
 void Renderer::remember_texture(uint64_t uid, uint32_t desc) {
     texUidKey_[uid_slot(uid)] = uid;
     texUidDesc_[uid_slot(uid)] = desc;
@@ -52,10 +138,14 @@ void Renderer::remember_texture(uint64_t uid, uint32_t desc) {
 // Descriptor of a texture that is loaded already, or 0 (the white image).
 uint32_t Renderer::cached_texture(uint64_t uid) {
     const uint32_t slot = uid_slot(uid);
-    if (texUidKey_[slot] == uid) return texUidDesc_[slot];
+    if (texUidKey_[slot] == uid) {
+        owned_[texUidDesc_[slot]].used = framesSinceReset_;
+        return texUidDesc_[slot];
+    }
     const auto it = texMap_.find(uid);
     if (it == texMap_.end()) return 0;
     remember_texture(uid, it->second.desc);
+    owned_[it->second.desc].used = framesSinceReset_;
     return it->second.desc;
 }
 
@@ -76,13 +166,13 @@ static bool fix_tile_height(DkImageLayoutMaker& maker, uint32_t rows) {
 }
 
 // The snapshot as w * h RGBA8, with the movie filter.
-void Renderer::write_texels(uint8_t* dst, const std::shared_ptr<const TexSnap>& snap, int plane) {
+void Renderer::write_texels(uint8_t* dst, const TexSnap* snap, int plane) {
     const size_t pixels = (size_t)snap->w * snap->h;
     if (snap->tiled_i8) {
         const uint8_t* texels = snap->rgba.data();
         const bool luma = plane == 0 && snap->rgba.size() >= pixels;
         if (luma && menu_state().film.load(std::memory_order_relaxed)) {
-            texels = film_.luma(snap->uid, texels, snap->w, snap->h, snap);
+            texels = film_.luma(snap->uid, texels, snap->w, snap->h, snap->shared_from_this());
             if (film_.stats.pictures == 300) {
                 log_printf("movie film: of 300 pictures %u rejoined, %u smoothed\n", film_.stats.woven,
                            film_.stats.smoothed);
@@ -121,6 +211,80 @@ void Renderer::upload_mipmaps(DkCmdBuf cb, const DkCopyBuf& src, const DkImageVi
     stats_.mipTextures++;
 }
 
+// Room for texels until the frame is drawn. The first frame of a level can bring more than the staging memory
+// takes: it goes on in blocks of its own, freed with the frame.
+bool Renderer::staging(Slot& s, size_t bytes, uint8_t*& to, DkGpuAddr& from) {
+    const uint32_t at = (s.stagingUsed + 63u) & ~63u;
+    if (at + bytes <= kStagingSize) {
+        to = s.cpu + kStagingOff + at;
+        from = s.gpu + kStagingOff + at;
+        s.stagingUsed = uint32_t(at + bytes);
+        return true;
+    }
+    if (!s.spill || s.spillUsed + bytes > s.spillSize) {
+        const uint32_t size = std::max(4u << 20, uint32_t(bytes + 0xFFFu) & ~0xFFFu);
+        s.spill = create_block(device_, size, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+        s.spillUsed = 0, s.spillSize = s.spill ? size : 0;
+        if (!s.spill) return false;
+        s.largeUploads.push_back(s.spill);
+    }
+    to = (uint8_t*)dkMemBlockGetCpuAddr(s.spill) + s.spillUsed;
+    from = dkMemBlockGetGpuAddr(s.spill) + s.spillUsed;
+    s.spillUsed += uint32_t(bytes + 63u) & ~63u;
+    return true;
+}
+
+// A clamped texture repeats its outermost texels as far as a wall goes. Halving mixes in what lies next to them,
+// such as the glass of a window, which then shows as pale areas on the wall. Its smaller levels are made here
+// instead, where the texels at a clamped edge only take from that edge. Whole levels: copies of single rows
+// into a small level damage their neighbours.
+bool Renderer::upload_clamped(Slot& s, const TexSnap& snap, const DkCopyBuf& full, const DkImageView& view, uint32_t levels,
+                              bool clampS, bool clampT) {
+    uint32_t w = snap.w, h = snap.h;
+    size_t room = 0;
+    for (uint32_t level = 1; level < levels; level++) room += (size_t(std::max(1u, w >> level)) * std::max(1u, h >> level) * 4 + 63) & ~size_t(63);
+    uint8_t* smaller;
+    DkGpuAddr smallerGpu;
+    if (!staging(s, room, smaller, smallerGpu)) return false;
+    std::vector<uint8_t>&from = levelFrom_, &to = levelTo_;
+    from.assign(snap.rgba.data(), snap.rgba.data() + size_t(w) * h * 4);
+    DkImageView one = view;
+    one.mipLevelCount = 1;
+    const DkImageRect all{0, 0, 0, w, h, 1};
+    dkCmdBufCopyBufferToImage(s.cb, &full, &one, &all, 0);
+    for (uint32_t level = 1; level < levels; level++) {
+        const uint32_t nw = std::max(1u, w / 2), nh = std::max(1u, h / 2);
+        to.resize(size_t(nw) * nh * 4);
+        const auto pair = [](uint32_t i, uint32_t count, uint32_t before, bool clamp, uint32_t& a, uint32_t& b) {
+            a = std::min(2 * i, before - 1), b = std::min(2 * i + 1, before - 1);
+            if (clamp && i == 0) b = a;
+            else if (clamp && i + 1 == count) a = b;
+        };
+        for (uint32_t y = 0; y < nh; y++) {
+            uint32_t y0, y1;
+            pair(y, nh, h, clampT, y0, y1);
+            const uint8_t *upper = &from[size_t(y0) * w * 4], *lower = &from[size_t(y1) * w * 4];
+            uint8_t* out = &to[size_t(y) * nw * 4];
+            for (uint32_t x = 0; x < nw; x++, out += 4) {
+                uint32_t x0, x1;
+                pair(x, nw, w, clampS, x0, x1);
+                for (int c = 0; c < 4; c++) out[c] = uint8_t((upper[x0 * 4 + c] + upper[x1 * 4 + c] + lower[x0 * 4 + c] + lower[x1 * 4 + c] + 2) / 4);
+            }
+        }
+        std::memcpy(smaller, to.data(), to.size());
+        const DkCopyBuf src{smallerGpu, 0, 0};
+        const size_t step = (to.size() + 63) & ~size_t(63);
+        smaller += step, smallerGpu += step;
+        const DkImageRect rect{0, 0, 0, nw, nh, 1};
+        one.mipLevelOffset = uint8_t(level);
+        dkCmdBufCopyBufferToImage(s.cb, &src, &one, &rect, 0);
+        from.swap(to);
+        w = nw, h = nh;
+    }
+    stats_.mipTextures++;
+    return true;
+}
+
 constexpr uint32_t kReplacedPerFrame = 8u << 20;  // leaves half of the staging memory to the game's own textures
 
 // The replacement of a texture, or 0 when the original has to do for now.
@@ -150,7 +314,6 @@ uint32_t Renderer::upload_picture(const PackImage& picture) {
     uint32_t levels = uint32_t(image->levels.size());
     uint32_t bytes = 0;
     for (const PackImage::Level& level : image->levels) bytes += (uint32_t(level.bytes) + 63u) & ~63u;
-    if (nextDesc_ >= kMaxImageDescs) return 0;
 
     const PackImage::Level& base = image->levels[0];
     DkImageLayoutMaker maker;
@@ -171,8 +334,7 @@ uint32_t Renderer::upload_picture(const PackImage& picture) {
     DkImageLayout layout;
     dkImageLayoutInitialize(&layout, &maker);
     const uint64_t size = dkImageLayoutGetSize(&layout), align = dkImageLayoutGetAlignment(&layout);
-    const uint64_t offset = (imgPool_.used + align - 1) / align * align;
-    if (replacedBytes_ + size > replacedLimit_ || offset + size > imgPool_.size) {
+    if (replacedBytes_ + size > replacedLimit_) {
         // Drop those of earlier scenes, but not again and again when one scene is too much.
         if (framesSinceReset_ > 1200 && size <= replacedLimit_) needTexReset_ = true;
         return 0;
@@ -194,16 +356,16 @@ uint32_t Renderer::upload_picture(const PackImage& picture) {
         from = dkMemBlockGetGpuAddr(large);
     }
     const uint64_t uploadStart = fepor::rt::profile_ns();
+    uint32_t id, offset;
+    if (!new_image(size, align, id, offset)) return 0;
     DkImage target;
-    dkImageInitialize(&target, &layout, imgPool_.mem, uint32_t(offset));
-    imgPool_.used = uint32_t(offset + size);
-    replacedBytes_ += size;
+    dkImageInitialize(&target, &layout, imgPool_.mem, offset);
+    replacedBytes_ += owned_[id].size;
     replacedInFrame_ += bytes;
     DkImageView view;
     dkImageViewDefaults(&view, &target);
     DkImageDescriptor desc;
     dkImageDescriptorInitialize(&desc, &view, false, false);
-    const uint32_t id = nextDesc_++;
     dkCmdBufPushData(s.cb, miscGpu_ + kMiscImageSet + id * kDescSize, &desc, kDescSize);
     descDirty_ = true;
     uint32_t at = 0;
@@ -223,7 +385,6 @@ uint32_t Renderer::upload_picture(const PackImage& picture) {
     stats_.texUploadNs += fepor::rt::profile_ns() - uploadStart;
     stats_.texUploadBytes += bytes;
     stats_.newTextures++;
-    texImages_++;
     descLevels_[id] = uint8_t(std::min(levels, 15u) | kReplaced);
     return id;
 }
@@ -253,28 +414,34 @@ void Renderer::show_replacements() {
 
 // Image descriptor of a texture, uploading it when it is new. plane: 0 to 2
 // for the pictures of a movie, else -1.
-uint32_t Renderer::gpu_texture(const std::shared_ptr<const TexSnap>& snap, int plane, uint32_t levels) {
+uint32_t Renderer::gpu_texture(const TexSnap* snap, int plane, uint32_t levels, bool clampS, bool clampT) {
     if (!snap || snap->w == 0 || snap->h == 0) return kDescWhite;
-    if (needTexReset_ && texMap_.size() > 1600) {
-        texMap_.clear();  // bound the map for long FMV streams
-        std::memset(texUidKey_, 0, sizeof texUidKey_);
-    }
     if (snap->w == 1 && snap->h == 1) return kDescWhite;
+    const uint8_t sides = uint8_t(clampS | clampT << 1);
+    uint8_t keep = sides;
     if (const uint32_t desc = cached_texture(snap->uid)) {
-        stats_.texHits++;
-        return desc;
+        // One wall may repeat a picture that another one clamps: that one needs the edges kept (upload_clamped).
+        const uint8_t have = descEdges_[desc];
+        if (!(sides & ~have) || (descLevels_[desc] & kReplaced) || descLevels_[desc] < 2) {
+            stats_.texHits++;
+            return desc;
+        }
+        keep = sides | have;
+        texMap_.erase(snap->uid);
     }
     if (plane < 0 && snap->buttons && !(textureMode_ && snap->replacement >= 0)) {
         const std::shared_ptr<const PackImage> image = button_pictures().image(snap->rgba.data());
         if (const uint32_t desc = image ? upload_picture(*image) : 0) {
-            texMap_.emplace(snap->uid, GpuTex{desc, snap});
+            texMap_.emplace(snap->uid, GpuTex{desc, snap->shared_from_this()});
+            owned_[desc].uid = snap->uid;
             remember_texture(snap->uid, desc);
             return desc;
         }
     }
     if (textureMode_ && plane < 0 && snap->replacement >= 0) {
         if (const uint32_t desc = upload_replacement(*snap)) {
-            texMap_.emplace(snap->uid, GpuTex{desc, snap});
+            texMap_.emplace(snap->uid, GpuTex{desc, snap->shared_from_this()});
+            owned_[desc].uid = snap->uid;
             remember_texture(snap->uid, desc);
             return desc;
         }
@@ -284,13 +451,10 @@ uint32_t Renderer::gpu_texture(const std::shared_ptr<const TexSnap>& snap, int p
     MoviePlane* stream = plane >= 0 && !(planeMask_ & (1u << plane)) ? &planes_[curSlot_][plane] : nullptr;
     // The movies come in two sizes; an image only takes a picture of its own.
     const bool reuse = stream && stream->id != 0 && stream->w == snap->w && stream->h == snap->h;
-    if (!reuse && nextDesc_ >= kMaxImageDescs) {
-        needTexReset_ = true;
-        return kDescWhite;
-    }
     const size_t bytes = (size_t)snap->w * snap->h * 4u;
-    const uint32_t staging = (s.stagingUsed + 63u) & ~63u;
-    if (staging + bytes > kStagingSize) {
+    uint8_t* to;
+    DkGpuAddr from;
+    if (!staging(s, bytes, to, from)) {
         if (!warnedStaging_) {
             warnedStaging_ = true;
             log_printf("render: texture staging full in one frame (%u bytes); new textures skipped\n", (unsigned)bytes);
@@ -313,33 +477,27 @@ uint32_t Renderer::gpu_texture(const std::shared_ptr<const TexSnap>& snap, int p
     dkImageLayoutInitialize(&layout, &maker);
     const uint32_t size = (uint32_t)dkImageLayoutGetSize(&layout);
     const uint32_t align = dkImageLayoutGetAlignment(&layout);
-    const uint32_t offset = reuse ? stream->off : (imgPool_.used + align - 1) / align * align;
-    if (offset + size > imgPool_.size) {
-        needTexReset_ = true;
-        if (!warnedImages_) {
-            warnedImages_ = true;
-            log_printf("render: texture image memory full; textures will reload\n");
-        }
-        return kDescWhite;
-    }
+    uint32_t id = 0, offset = 0;
+    if (reuse) {
+        id = stream->id, offset = stream->off;
+        owned_[id].used = framesSinceReset_;
+    } else if (!new_image(size, align, id, offset)) return kDescWhite;
 
     const uint64_t uploadStart = fepor::rt::profile_ns();
     DkImage image;
     dkImageInitialize(&image, &layout, imgPool_.mem, offset);
-    if (!reuse) imgPool_.used = offset + size;
     DkImageView view;
     dkImageViewDefaults(&view, &image);
     DkImageDescriptor desc;
     dkImageDescriptorInitialize(&desc, &view, false, false);
-    const uint32_t id = reuse ? stream->id : nextDesc_++;
     dkCmdBufPushData(s.cb, miscGpu_ + kMiscImageSet + id * kDescSize, &desc, kDescSize);
     descDirty_ = true;
 
-    write_texels(s.cpu + kStagingOff + staging, snap, plane);
-    s.stagingUsed = (uint32_t)(staging + bytes);
-    const DkCopyBuf src{s.gpu + kStagingOff + staging, 0, 0};
+    write_texels(to, snap, plane);
+    const DkCopyBuf src{from, 0, 0};
     if (levels > 1) {
-        upload_mipmaps(s.cb, src, view, snap->w, snap->h, levels);
+        if (!keep || !upload_clamped(s, *snap, src, view, levels, keep & 1, keep & 2))
+            upload_mipmaps(s.cb, src, view, snap->w, snap->h, levels);
     } else {
         const DkImageRect rect{0, 0, 0, snap->w, snap->h, 1};
         dkCmdBufCopyBufferToImage(s.cb, &src, &view, &rect, 0);
@@ -349,15 +507,16 @@ uint32_t Renderer::gpu_texture(const std::shared_ptr<const TexSnap>& snap, int p
     stats_.texUploadNs += fepor::rt::profile_ns() - uploadStart;
     stats_.texUploadBytes += bytes;
     stats_.newTextures++;
-    if (!reuse) texImages_++;
     if (stream) {
         // Never in the caches: the image changes with the next picture.
         planeMask_ |= 1u << plane;
         *stream = MoviePlane{offset, id, snap->w, snap->h};
         return id;
     }
-    texMap_.emplace(snap->uid, GpuTex{id, snap});
+    texMap_.emplace(snap->uid, GpuTex{id, snap->shared_from_this()});
+    owned_[id].uid = snap->uid;
     descLevels_[id] = (uint8_t)levels;
+    descEdges_[id] = keep;  // also when there was no room for it: no second attempt
     remember_texture(snap->uid, id);
     return id;
 }

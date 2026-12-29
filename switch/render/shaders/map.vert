@@ -7,6 +7,10 @@ layout(location=2) in uvec4 b2;
 layout(location=3) in vec4 b3;
 layout(location=4) in uvec4 b4;
 layout(location=5) in uvec4 b5;
+// Only with V.lc[2].w: two more coordinate sets and the normal.
+layout(location=6) in uvec4 b6;
+layout(location=7) in uvec4 b7;
+layout(location=8) in uvec4 b8;
 layout(location=0) out vec4 v_col0;
 layout(location=1) out vec4 v_col1;
 layout(location=2) out vec3 v_uv0;
@@ -45,10 +49,11 @@ float f32(uvec4 x) {return uintBitsToFloat((x.x<<24u)|(x.y<<16u)|(x.z<<8u)|x.w);
 float s16(uvec2 x) {
     return float(bitfieldExtract(int((x.x<<8u)|x.y),0,16));
 }
+vec2 c, e;  // the third and the fourth set
 vec3 coord(int i, vec3 p, vec3 n, vec3 color, vec2 a, vec2 b) {
     vec4 t=V.info[i];
     int r=int(t.x);
-    vec3 v=r==0?p:r==1?n:r==2?color:r==5?vec3(a,1):r==6?vec3(b,1):vec3(0);
+    vec3 v=r==0?p:r==1?n:r==2?color:r==5?vec3(a,1):r==6?vec3(b,1):r==7?vec3(c,1):r==8?vec3(e,1):vec3(0);
     if(t.y!=0.0) return vec3(v.xy,1);
     vec4 q=vec4(v.xy,t.z!=0.0?v.z:1.0,1);
     int k=3*i;
@@ -58,32 +63,38 @@ vec3 coord(int i, vec3 p, vec3 n, vec3 color, vec2 a, vec2 b) {
 vec3 coord5(vec3 p, vec3 n, vec3 color, vec2 a, vec2 b) {
     vec4 t=V.lp[7];
     int r=int(t.x);
-    vec3 v=r==0?p:r==1?n:r==2?color:r==5?vec3(a,1):r==6?vec3(b,1):vec3(0);
+    vec3 v=r==0?p:r==1?n:r==2?color:r==5?vec3(a,1):r==6?vec3(b,1):r==7?vec3(c,1):r==8?vec3(e,1):vec3(0);
     if(t.y!=0.0) return vec3(v.xy,1);
     vec4 q=vec4(v.xy,t.z!=0.0?v.z:1.0,1);
     return vec3(dot(V.lp[4],q),dot(V.lp[5],q),t.w!=0.0?dot(V.lp[6],q):1.0);
 }
 vec4 packColor(vec4 c) {return floor(clamp(c,0.0,1.0)*255.0+0.5)/255.0;}
+// Positions to the last bit as in to_view() and after it in gx.cpp, see there: each step in this order.
+float to_view(vec4 m, vec3 p) {return fma(m.z,p.z,fma(m.y,p.y,fma(m.x,p.x,m.w)));}
 void main() {
     bool real=V.nm[0].w==0.0;  // float positions, packed another way: see mapDraw() in gx.cpp
     vec3 p=vec3(s16(b0.xy),s16(b0.zw),s16(b1.xy))*V.nm[0].w;
     ivec3 raw=ivec3(b1.zw,b2.x);
     if(real) { p=vec3(f32(b0),f32(b1),f32(b2)); raw=ivec3(b5.xyz); }
+    bool twice=V.lc[2].w!=0.0;
+    if(twice) raw=ivec3(b8.xyz);
+    c=vec2(s16(b6.xy),s16(b6.zw))*V.lc[0].w;
+    e=vec2(s16(b7.xy),s16(b7.zw))*V.lc[1].w;
     vec3 n=vec3(bitfieldExtract(raw,0,8))*(V.depth.z/64.0);
     bool wide=V.nm[2].w<0.0;
     if(wide&&real) {  // 11, 11 and 10 bits: see pack_normal() in gx.cpp
-        int q=int((b5.x<<24u)|(b5.y<<16u)|(b5.z<<8u)|b5.w);
+        uvec4 b=twice?b8:b5;
+        int q=int((b.x<<24u)|(b.y<<16u)|(b.z<<8u)|b.w);
         n=vec3(bitfieldExtract(q,21,11),bitfieldExtract(q,10,11),bitfieldExtract(q,0,10))*vec3(1.0/1023.0,1.0/1023.0,1.0/511.0)*V.depth.z;
     } else if(wide) n=vec3(s16(b1.zw),s16(b2.xy),s16(b2.zw))*(V.depth.z/16384.0);
     vec2 a=vec2(s16(b4.xy),s16(b4.zw))*abs(V.nm[2].w);
     vec2 b=vec2(s16(b5.xy),s16(b5.zw))*V.amb.w;
-    vec4 point=vec4(p,1);
-    vec3 view=vec3(dot(V.pm[0],point),dot(V.pm[1],point),dot(V.pm[2],point));
+    vec3 view=vec3(to_view(V.pm[0],p),to_view(V.pm[1],p),to_view(V.pm[2],p));
     vec3 normal=vec3(dot(V.nm[0].xyz,n),dot(V.nm[1].xyz,n),dot(V.nm[2].xyz,n));
     int slot=real?0:int(b2.y);
     if(!wide && slot!=0) {
         int k=slot*6-3;
-        view=vec3(dot(V.tex[k],point),dot(V.tex[k+1],point),dot(V.tex[k+2],point));
+        view=vec3(to_view(V.tex[k],p),to_view(V.tex[k+1],p),to_view(V.tex[k+2],p));
         normal=vec3(dot(V.tex[k+3].xyz,n),dot(V.tex[k+4].xyz,n),dot(V.tex[k+5].xyz,n));
     }
     vec4 col=vec4(V.flags.x!=0.0?b3.rgb:V.mat.rgb,V.flags.y!=0.0?b3.a:V.mat.a);
@@ -124,18 +135,17 @@ void main() {
     if(V.pick.x==1.0) v_uv0=v_uv1;
     if(V.pick.x==2.0) v_uv0=v_uv2;
     float w=-view.z;
-    vec2 xy=vec2(V.proj[0].x*view.x+V.proj[0].z*view.z,V.proj[1].y*view.y+V.proj[1].z*view.z);
+    vec2 xy=vec2(fma(V.proj[0].z,view.z,V.proj[0].x*view.x),fma(V.proj[1].z,view.z,V.proj[1].y*view.y));
     if(V.proj[3].w!=0.0) {  // no perspective: the skater's shadow
         w=1.0;
-        xy=vec2(V.proj[0].x*view.x+V.proj[0].w,V.proj[1].y*view.y+V.proj[1].w);
+        xy=vec2(fma(V.proj[0].x,view.x,V.proj[0].w),fma(V.proj[1].y,view.y,V.proj[1].w));
     }
-    float z=V.proj[2].z*view.z+V.proj[2].w;
+    float z=fma(V.proj[2].z,view.z,V.proj[2].w);
     // Not clamped here: a triangle that reaches behind the camera would get a tilted
     // depth. The rasterizer clamps per pixel (depthClampEnable).
-    float depth=((w!=0.0?z/w:0.0)*V.depth.x+V.depth.y)/16777215.0;
-    vec2 screen=V.vp.xy+(vec2(0.5)+xy*(1.0/w)*vec2(0.5,-0.5))*V.vp.zw;
-    gl_Position=vec4((screen.x/V.efb.x-1.0)*w,(1.0-screen.y/264.0)*w,depth*w,w);
+    float depth=fma(z,V.depth.x,w*V.depth.y);
+    gl_Position=vec4(fma(xy.x,V.efb.x,w*V.efb.y),fma(xy.y,V.efb.z,w*V.efb.w),depth,w);
 #ifdef FOG
-    write_fog((z*V.depth.x+V.depth.y*w)/16777215.0,w,screen.x);
+    write_fog(depth,w,V.vp.x+(xy.x/w*0.5+0.5)*V.vp.z);
 #endif
 }

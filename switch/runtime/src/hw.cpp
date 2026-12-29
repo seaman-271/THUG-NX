@@ -6,6 +6,7 @@
 // Patches, cheats, save states and speed steering are left out.
 #include "fepor/port_hooks.h"
 #include "fepor/rt.h"
+#include "relay.h"
 
 #include <algorithm>
 #include <array>
@@ -295,6 +296,9 @@ struct TapSink final : GxSink {
     void on_poke(const GxPoke& p) override {
         if (inner) inner->on_poke(p);
     }
+    void on_tlut(uint32_t place, const std::vector<uint8_t>& colours) override {
+        if (inner) inner->on_tlut(place, colours);
+    }
     bool peek_efb(uint32_t x, uint32_t y, bool depth, uint32_t& out) override {
         return inner ? inner->peek_efb(x, y, depth, out) : false;
     }
@@ -355,7 +359,10 @@ struct Hw::Impl {
     uint8_t* gx_slot_ram[kGxChunks] = {};
     uint32_t gx_prod = 0, gx_cons = 0, gx_pending = 0;
     // Under gx_mu. On the Switch every notify is a system call, waiter or not.
-    bool gx_worker_asleep = false, gx_guest_waits = false;
+    bool gx_worker_asleep = false;
+    std::atomic<bool> gx_guest_waits{false};  // changed under gx_mu
+    std::unique_ptr<Relay> relay;             // the sink runs in it, on another core
+    uint32_t gx_slot_relay[kGxChunks] = {};   // Relay::sent() after each chunk
     uint8_t* gx_cur_mem = nullptr;  // guest thread only: start of the current chunk, filled up to fepor_fifo_at (null: none)
     // The frame in work, see frame_ready()
     bool frame_waits = false;     // the game has its picture ready and waits for the refresh
@@ -392,11 +399,17 @@ namespace {
 void absorb_pe(Hw::Impl& s);
 void flush_pending(Hw::Impl& s, bool peek);
 
+// Everything the worker has decoded is with the renderer.
+bool relay_idle(const Hw::Impl& s) { return !s.relay || s.relay->idle(); }
+
 // The worker has reached the breakpoint and stands still.
-bool gx_at_break(const Hw::Impl& s) {
+bool gx_stands(const Hw::Impl& s) {
     return s.gx_hold.load(std::memory_order_acquire) &&
            (int32_t)(s.gx_done.load(std::memory_order_acquire) - s.gx_hold_at.load(std::memory_order_relaxed)) >= 0;
 }
+
+// And all it has decoded is done.
+bool gx_at_break(const Hw::Impl& s) { return gx_stands(s) && relay_idle(s); }
 
 void efb_note(Hw::Impl& s, uint8_t bit, const std::string& what) {
     if ((s.efb_noted & bit) == 0) {
@@ -464,7 +477,7 @@ void vi_tick(Hw::Impl& s, uint64_t now) {
     s.frame_may_hold = false;
     if (s.frame_waits) {
         s.frame_waits = s.frame_was_cut = false;
-        s.frame_may_hold = !display_plays_movie(now);
+        s.frame_may_hold = !display_plays_movie();
         s.frame_begin = now;
     }
     while (now >= s.vi_next) {
@@ -562,7 +575,7 @@ void gx_acquire_slot(Hw::Impl& s) {
     if (s.gx_active.load(std::memory_order_acquire) < kGxChunks) return;
     std::unique_lock<std::mutex> lk(s.gx_mu);
     s.gx_guest_waits = true;
-    if (gx_at_break(s)) {  // only an interrupt could end this, and the guest cannot take one in the middle of a store
+    if (gx_stands(s)) {  // only an interrupt could end this, and the guest cannot take one in the middle of a store
         static unsigned noted = 0;
         if (noted++ < 4) log_printf("gx: pipeline full at a breakpoint, going on without it\n");
         s.gx_hold = false;
@@ -710,13 +723,13 @@ void gx_worker_loop(Hw::Impl* sp) {
     // Reuse the completion lock for the next dequeue. Decode outside it.
     std::unique_lock<std::mutex> lock(s.gx_mu);
     for (;;) {
-        while (!s.gx_stop && (s.gx_pending == 0 || gx_at_break(s))) {
+        while (!s.gx_stop && (s.gx_pending == 0 || gx_stands(s))) {
             if (s.gx_guest_waits) s.gx_done_cv.notify_all();
             s.gx_worker_asleep = true;
             s.gx_work_cv.wait(lock);
         }
         s.gx_worker_asleep = false;
-        if (s.gx_stop && (s.gx_pending == 0 || gx_at_break(s))) break;
+        if (s.gx_stop && (s.gx_pending == 0 || gx_stands(s))) break;
         const uint32_t slot = s.gx_cons % kGxChunks;
         const uint32_t len = s.gx_slot_len[slot];
         uint8_t* ram = s.gx_slot_ram[slot];
@@ -731,6 +744,10 @@ void gx_worker_loop(Hw::Impl* sp) {
         }
         s.gx.feed(s.gx_slot_mem.data() + (size_t)slot * kGxChunkSize, len, ram, &tap);
         if (s.gx_active.load(std::memory_order_relaxed) == 1) tap.on_idle();  // this was the last one
+        if (s.relay) {
+            s.gx_slot_relay[slot] = s.relay->sent();
+            s.relay->kick();
+        }
         g_guest_perf.gx_feed_ns.fetch_add(profile_ns() - t0, std::memory_order_relaxed);
         if (s.trace_gx && tap.finish) {
             std::fprintf(stderr, "gx: draw done; draws %llu vertices %llu copies %llu unknown %llu bytes %llu\n",
@@ -741,6 +758,8 @@ void gx_worker_loop(Hw::Impl* sp) {
         // The guest thread owns pe_intsr/pe_token/pe_finish_pending; pass the
         // worker's token/finish on through atomics so polling never waits for
         // every queued GX command.
+        // With the helper: see relay_signal().
+        if (s.relay) tap.has_token = tap.finish = false;
         if (tap.has_token) s.pe_async_token.store(tap.token, std::memory_order_relaxed);
         uint32_t bits = 0;
         if (tap.has_token) bits |= 1u;
@@ -757,6 +776,20 @@ void gx_worker_loop(Hw::Impl* sp) {
     }
 }
 
+// Helper thread of the relay: the game may know now that everything up to here was drawn.
+void relay_signal(void* user, bool finish, uint16_t token) {
+    Hw::Impl& s = *static_cast<Hw::Impl*>(user);
+    if (!finish) s.pe_async_token.store(token, std::memory_order_relaxed);
+    s.pe_async.fetch_or(finish ? 2u : 1u, std::memory_order_release);
+}
+
+void relay_drained(void* user) {
+    Hw::Impl& s = *static_cast<Hw::Impl*>(user);
+    if (!s.gx_guest_waits.load(std::memory_order_relaxed)) return;
+    { std::lock_guard<std::mutex> lk(s.gx_mu); }
+    s.gx_done_cv.notify_all();
+}
+
 void gx_stop(Hw::Impl& s) {
     {
         std::lock_guard<std::mutex> lk(s.gx_mu);
@@ -764,6 +797,10 @@ void gx_stop(Hw::Impl& s) {
     }
     s.gx_work_cv.notify_all();
     if (s.gx_thread.joinable()) s.gx_thread.join();
+    if (s.relay) {
+        s.tap.inner = s.sink.get();
+        s.relay.reset();
+    }
 }
 
 // Guest thread: move the GX worker's token/finish flags into the device state.
@@ -778,17 +815,18 @@ void absorb_pe(Hw::Impl& s) {
 
 // Guest thread only. Report actual blocking time by register class.
 void flush_pending(Hw::Impl& s, bool peek) {
-    if (!gx_filled(s) && s.gx_active.load(std::memory_order_acquire) == 0) {
+    if (!gx_filled(s) && s.gx_active.load(std::memory_order_acquire) == 0 && relay_idle(s)) {
         absorb_pe(s);
         return;
     }
     gx_submit_partial(s);
-    if (s.gx_active.load(std::memory_order_acquire) != 0) {
+    if (s.gx_active.load(std::memory_order_acquire) != 0 || !relay_idle(s)) {
         const uint64_t t0 = profile_ns();
         {
             std::unique_lock<std::mutex> lk(s.gx_mu);
             s.gx_guest_waits = true;
-            s.gx_done_cv.wait(lk, [&] { return s.gx_pending == 0 || gx_at_break(s); });
+            std::atomic_thread_fence(std::memory_order_seq_cst);  // against relay_drained()
+            s.gx_done_cv.wait(lk, [&] { return (s.gx_pending == 0 || gx_stands(s)) && relay_idle(s); });
             s.gx_guest_waits = false;
         }
         const uint64_t now = profile_ns(), dt = now - t0;
@@ -962,7 +1000,7 @@ uint32_t Hw::read(uint32_t ea, uint32_t size) {
         v = fifo_write_pointer(s);
     } else if (off == kCpStatus && size == 2) {  // 4 reading idle, 8 commands idle, 16 at the breakpoint
         const bool stopped = gx_at_break(s);
-        v = (stopped || s.gx_active.load(std::memory_order_acquire) == 0 ? 0x0Cu : 0u) | (stopped ? 0x10u : 0u);
+        v = (stopped || (s.gx_active.load(std::memory_order_acquire) == 0 && relay_idle(s)) ? 0x0Cu : 0u) | (stopped ? 0x10u : 0u);
     } else if (off >= kViDi && off < kViDiEnd) {
         const uint32_t w = s.vi_di[(off - kViDi) / 4];
         if (size == 4) {
@@ -1118,7 +1156,9 @@ uint32_t Hw::gx_ticket() {
 }
 bool Hw::gx_decoded(uint32_t ticket) {
     std::lock_guard<std::mutex> lk(impl_->gx_mu);
-    return impl_->gx_stop || (int32_t)(impl_->gx_cons - ticket) >= 0;
+    if (impl_->gx_stop) return true;
+    if ((int32_t)(impl_->gx_cons - ticket) < 0) return false;
+    return !impl_->relay || impl_->relay->passed(impl_->gx_slot_relay[(ticket - 1) % kGxChunks]);
 }
 
 bool Hw::gx_held() const { return gx_at_break(*impl_); }
@@ -1162,12 +1202,22 @@ void Hw::set_language(uint8_t code) { impl_->exi.set_language(code); }
 void Hw::set_pad(int port, const PadState& p, bool connected) { impl_->si.set_pad(port, p, connected); }
 
 void Hw::set_sink(std::unique_ptr<GxSink> sink) {
+    impl_->relay.reset();
     if (sink) {
         impl_->sink = std::move(sink);
     } else {
         impl_->sink.reset(new CountingSink());
     }
     impl_->tap.inner = impl_->sink.get();
+#ifdef __SWITCH__
+    const bool help = true;
+#else
+    const bool help = std::getenv("FEPOR_RELAY") != nullptr;
+#endif
+    if (help) {
+        impl_->relay = std::make_unique<Relay>(impl_->sink.get(), impl_.get(), relay_signal, relay_drained);
+        impl_->tap.inner = impl_->relay.get();
+    }
 }
 
 void Hw::set_audio_sink(AudioSink* sink) { impl_->audio = sink; }

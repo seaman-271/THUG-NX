@@ -23,21 +23,15 @@ layout(location = 2) out vec3 v_uv;
 layout(std140, binding = 0) uniform Vert
 {
     vec4 vp;   // .x, .y, .z (width), .w (height): GX viewport in guest pixels
-    vec4 efb;  // .x = half width of the guest EFB in guest pixels (320 or 432)
+    vec4 efb;  // clip space of the GX viewport to that of the whole EFB: x scale, x offset, y scale, y offset
     vec4 pick; // .x = texture coordinate set the stage samples (0..7)
 } V;
 
 void main()
 {
     const float w = a_pos.w;
-    const float iw = 1.0 / w;
-    const float nx = a_pos.x * iw;
-    const float ny = a_pos.y * iw;
-    const float sx = V.vp.x + (nx * 0.5 + 0.5) * V.vp.z;
-    const float sy = V.vp.y + (0.5 - 0.5 * ny) * V.vp.w;
-    const float xn = sx / V.efb.x - 1.0;
-    const float yn = 1.0 - sy / 264.0;
-    gl_Position = vec4(xn * w, yn * w, a_pos.z, w);
+    // Without a division, and like the end of map.vert: layers in one plane need the same bits.
+    gl_Position = vec4(fma(a_pos.x, V.efb.x, w * V.efb.y), fma(a_pos.y, V.efb.z, w * V.efb.w), a_pos.z, w);
     v_col0 = a_col0;
     v_col1 = a_col1;
     const int i = int(V.pick.x);

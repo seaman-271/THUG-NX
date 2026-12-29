@@ -117,7 +117,7 @@ static uint32_t tev_kind(const GxRenderState& st, uint32_t stages) {
 
 // Consecutive draws often share one state, so this is worked out once per state serial.
 const DrawTraits& Renderer::traits(const GxRenderState& st) {
-    DrawTraits& t = traits_;
+    DrawTraits& t = traits_[st.serial % kKeptTraits];
     if (t.valid && t.serial == st.serial) return t;
     t.valid = true;
     t.serial = st.serial;
@@ -163,34 +163,30 @@ const DrawTraits& Renderer::traits(const GxRenderState& st) {
 DkShader const* Renderer::spec_shader(const Event& ev) {
     uint32_t efbMaps = 0;
     for (int m = 0; m < 8; m++) efbMaps |= (ev.efb_tex[m] >= 0 ? 1u : 0u) << m;
-    if (traits_.specEfb != efbMaps) {
-        traits_.specEfb = efbMaps;
+    DrawTraits& t = traits_[ev.state->serial % kKeptTraits];
+    if (t.specEfb != efbMaps) {
+        t.specEfb = efbMaps;
         const bool fog = ev.state->fog.on();
         fepor_spec::Key key;
         fepor_spec::make_key(*ev.state, ev.used_tex, ev.efb_tex, key);
-        if (!lastSpecValid_ || fog != lastSpecFog_ || !key.same(lastSpecKey_)) {
-            lastSpec_ = nullptr;
-            const auto it = specIndex_.find(key.hash);
-            if (it != specIndex_.end()) {
-                const SpecShader& shader = kSpecShaders[it->second];
-                if (shader.n == key.n && std::equal(key.w, key.w + key.n, shader.words))
-                    lastSpec_ = &specShaders_[fog ? 1 : 0][it->second];
-            }
-            if (!lastSpec_ && specMissSeen_.size() < 64 && specMissSeen_.insert(key.hash).second) {
-                // One line per new configuration, so the next build can include it.
-                char text[600];
-                int at = 0;
-                for (uint32_t i = 0; i < key.n && at < (int)sizeof text - 12; i++)
-                    at += std::snprintf(text + at, sizeof text - (size_t)at, i ? ".%x" : "%x", key.w[i]);
-                log_printf("spec-miss-v19: %s\n", text);
-            }
-            lastSpecFog_ = fog;
-            lastSpecKey_ = key;
-            lastSpecValid_ = true;
+        t.spec = nullptr;
+        const auto it = specIndex_.find(key.hash);
+        if (it != specIndex_.end()) {
+            const SpecShader& shader = kSpecShaders[it->second];
+            if (shader.n == key.n && std::equal(key.w, key.w + key.n, shader.words))
+                t.spec = &specShaders_[fog ? 1 : 0][it->second];
+        }
+        if (!t.spec && specMissSeen_.size() < 64 && specMissSeen_.insert(key.hash).second) {
+            // One line per new configuration, so the next build can include it.
+            char text[600];
+            int at = 0;
+            for (uint32_t i = 0; i < key.n && at < (int)sizeof text - 12; i++)
+                at += std::snprintf(text + at, sizeof text - (size_t)at, i ? ".%x" : "%x", key.w[i]);
+            log_printf("spec-miss-v19: %s\n", text);
         }
     }
-    ++(lastSpec_ ? stats_.specDraws : stats_.specMisses);
-    return lastSpec_;
+    ++(t.spec ? stats_.specDraws : stats_.specMisses);
+    return t.spec;
 }
 
 // rigid5.vert: five texture coordinate sets, one matrix, no light falloff.

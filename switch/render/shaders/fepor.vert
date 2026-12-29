@@ -37,7 +37,7 @@ layout(location = 4, component = 3) out float v_fogX;
 layout(std140, binding = 0) uniform Vert
 {
     vec4 vp;   // .x, .y, .z (width), .w (height): GX viewport in guest pixels
-    vec4 efb;  // .x = half width of the guest EFB in guest pixels (320 or 432)
+    vec4 efb;  // clip space of the GX viewport to that of the whole EFB: x scale, x offset, y scale, y offset
     vec4 pick; // .x = texture coordinate set for the 1-stage shader (unused here)
     vec4 fogA, fogColor, fogRange;  // VertUbo in renderer.h
 } V;
@@ -59,20 +59,10 @@ void write_fog(float zw, float w, float sx)
 void main()
 {
     const float w = a_pos.w;
-    const float iw = 1.0 / w;
-    const float nx = a_pos.x * iw;
-    const float ny = a_pos.y * iw;
-    // Same mapping as to_screen() in switch/runtime/src/render.cpp.
-    const float sx = V.vp.x + (nx * 0.5 + 0.5) * V.vp.z;
-    const float sy = V.vp.y + (0.5 - 0.5 * ny) * V.vp.w;
-    // deko3d (DepthZeroToOne, YAxisPointsUp, OriginUpperLeft): guest pixels map
-    // across the guest EFB width (640, or 864 with 16:9 pad columns) scaled by
-    // the internal resolution.
-    const float xn = sx / V.efb.x - 1.0;
-    const float yn = 1.0 - sy / 264.0;
-    gl_Position = vec4(xn * w, yn * w, a_pos.z, w);
+    // Without a division, and like the end of map.vert: layers in one plane need the same bits.
+    gl_Position = vec4(fma(a_pos.x, V.efb.x, w * V.efb.y), fma(a_pos.y, V.efb.z, w * V.efb.w), a_pos.z, w);
 #ifdef FOG
-    write_fog(a_pos.z, w, sx);
+    write_fog(a_pos.z, w, V.vp.x + (a_pos.x / w * 0.5 + 0.5) * V.vp.z);
 #endif
     v_col0 = a_col0;
     v_col1 = a_col1;

@@ -6,6 +6,7 @@
 // instead, for slow renderers), FEPOR_PAD_REPLAY=<file> plays a recording back.
 #include <algorithm>
 #include <atomic>
+#include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <cctype>
@@ -139,6 +140,7 @@ struct Press {
     uint64_t from = 0;
     uint64_t frames = 6;
     uint8_t sx = 128, sy = 128;  // control stick
+    uint8_t cx = 128, cy = 128;  // the right one
     uint32_t play = 0;  // L2 and R2, which the GameCube does not have
     int port = 0;
 };
@@ -168,7 +170,7 @@ std::vector<Press> parse_script(const std::string& spec) {
             from_s = when;
         }
         uint16_t buttons = 0;
-        uint8_t sx = 128, sy = 128;
+        uint8_t sx = 128, sy = 128, cx = 128, cy = 128;
         uint32_t play = 0;
         int port = 0;
         size_t npos = 0;
@@ -195,6 +197,10 @@ std::vector<Press> parse_script(const std::string& spec) {
             else if (n == "SD") sy = 38;
             else if (n == "SL") sx = 38;
             else if (n == "SR") sx = 218;
+            else if (n == "CU") cy = 218;  // the right stick
+            else if (n == "CD") cy = 38;
+            else if (n == "CL") cx = 38;
+            else if (n == "CR") cx = 218;
             else log_printf("fepor: FEPOR_PAD: unknown button \"%s\"\n", n.c_str());
             if (bar == std::string::npos) break;
             npos = bar + 1;
@@ -203,6 +209,8 @@ std::vector<Press> parse_script(const std::string& spec) {
         p.buttons = buttons;
         p.sx = sx;
         p.sy = sy;
+        p.cx = cx;
+        p.cy = cy;
         p.play = play;
         p.port = port;
         p.from = parse_u64(from_s, 0);
@@ -304,6 +312,7 @@ struct Si::Impl {
     std::vector<std::pair<uint64_t, PadState>> replay;
     size_t replay_next = 0;
     uint64_t frame = 0;
+    uint64_t second_from = 0, second_to = ~0ull;  // FEPOR_PAD2=from-to: when a script's second controller is there
     bool pad_frame_clock = false;
     bool trace_rumble = false;
 
@@ -345,7 +354,7 @@ struct Si::Impl {
             const uint64_t start = level_start.load(std::memory_order_relaxed);
             uint32_t play[kPads] = {};
             for (const Press& p : script) {
-                ports[p.port].connected = true;
+                ports[p.port].connected = p.port == 0 || (clock >= second_from && clock < second_to);
                 // From 100000 on: frames after a level started (thug.cpp).
                 const bool level = p.from >= 100000;
                 if (level && !start) continue;
@@ -358,6 +367,8 @@ struct Si::Impl {
                 if (p.buttons & button::R) pad.rt = 255;
                 if (p.sx != 128) pad.sx = p.sx;
                 if (p.sy != 128) pad.sy = p.sy;
+                if (p.cx != 128) pad.cx = p.cx;
+                if (p.cy != 128) pad.cy = p.cy;
             }
             for (int i = 0; i < kPads; i++) script_shoulders[i].store(play[i], std::memory_order_relaxed);
         }
@@ -385,6 +396,7 @@ struct Si::Impl {
             }
             uint32_t hi = 0, lo = 0;
             pad_words(ports[i].pad, hi, lo);
+            right_stick[i].store(uint16_t(ports[i].pad.cx | ports[i].pad.cy << 8), std::memory_order_relaxed);
             const uint32_t at = (C0_IN_H + i * CHANNEL) / 4;
             regs[at] = hi;
             regs[at + 1] = lo;
@@ -485,6 +497,7 @@ struct Si::Impl {
 Si::Si() : impl_(std::make_unique<Impl>()) {
     Impl& im = *impl_;
     if (const char* s = std::getenv("FEPOR_PAD")) im.script = parse_script(s);
+    if (const char* p = std::getenv("FEPOR_PAD2")) std::sscanf(p, "%" SCNu64 "-%" SCNu64, &im.second_from, &im.second_to);
     if (const char* p = std::getenv("FEPOR_PAD_RECORD")) {
         im.record = std::fopen(p, "w");
         if (!im.record) log_printf("fepor: FEPOR_PAD_RECORD: cannot write %s\n", p);

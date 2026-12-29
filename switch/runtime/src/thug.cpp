@@ -11,6 +11,7 @@
 #include <atomic>
 #include <bit>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -27,7 +28,17 @@
 #include "port_scripts.h"
 
 namespace fepor::rt {
+static std::atomic<bool> aspect_known{false};
 bool wide_picture() {
+#ifndef __SWITCH__
+    static const char* const off = std::getenv("FEPOR_WIDE");  // tests: 0 leaves everything where the game has it
+    if (off && *off == '0') return false;
+#endif
+    // The first picture, with the copyright, comes before the game sets its aspect.
+    if (!aspect_known.load(std::memory_order_relaxed)) {
+        static const char* const wide = std::getenv("FEPOR_WIDE");  // for the tests
+        return !wide || *wide != '0';
+    }
     float aspect;
     const uint32_t bits = machine().read_u32(0x80406B98u);  // SetScreenAspect: 4/3 or 16/9
     std::memcpy(&aspect, &bits, 4);
@@ -57,6 +68,9 @@ HOOK(8001c8b4, place_corner)
 HOOK(8001a0e0, wait_for_others)
 HOOK(8005a5a0, start_screen)
 HOOK(80115b78, play_film)
+HOOK(800ec1f4, draw_film)
+HOOK(8021da70, sound_frame)
+HOOK(80123930, pick_profile)
 HOOK(80137948, launch_level)
 HOOK(800f71ac, load_script)
 HOOK(800acc10, find_trigger)
@@ -83,11 +97,15 @@ HOOK(8012fbb0, save_to_card)
 HOOK(801301e0, load_from_card)
 HOOK(80130100, sections_to_load)
 HOOK(8011f320, port_command)
+HOOK(801279cc, global_flag)
 HOOK(800e6e94, pause_music)
+HOOK(800fec80, music_frame)
 HOOK(800e6f38, pause_streams)
 HOOK(8000bfd4, shake_pad)
 HOOK(801e473c, erase_at_cursor)
 HOOK(801db708, erase_pieces)
+HOOK(8000b97c, read_device)
+HOOK(801e3a30, park_buttons)
 HOOK(80014c28, find_console)
 HOOK(8004c604, show_loading)
 HOOK(8004c69c, hide_loading)
@@ -102,6 +120,8 @@ void f_801d79dc(fepor::Context& __restrict);
 void f_801dba68(fepor::Context& __restrict);
 void f_801da4c4(fepor::Context& __restrict);
 void f_8000faf8(fepor::Context& __restrict);
+void f_8011df00(fepor::Context& __restrict);
+void f_800f1d8c(fepor::Context& __restrict c);
 void f_800f1cfc(fepor::Context& __restrict);
 void f_801c4594(fepor::Context& __restrict);
 void f_8010a518(fepor::Context& __restrict);
@@ -114,12 +134,25 @@ void f_800f1ba8(fepor::Context& __restrict);
 
 namespace fepor::rt {
 std::atomic<uint32_t> play_pad[kPads]{kPlayPadFromGame, kPlayPadFromGame};
+std::atomic<bool> two_players{false};
 std::atomic<bool> camera_button[kPads]{};
 std::atomic<int> skip_films{1};
 void (*picture_drawn)(uint32_t*) = nullptr;
 std::atomic<bool> pro_controller{false};
 std::atomic<bool> loading{true};  // from the start to the first menu
 std::atomic<int> autosave{1};
+std::atomic<int> turn_x{std::getenv("FEPOR_TURN") ? 1 : 0}, turn_y{std::getenv("FEPOR_TURN") ? 1 : 0};
+std::atomic<uint16_t> right_stick[kPads]{0x8080, 0x8080};
+std::atomic<bool> second_picks{false};
+uint8_t* film_room(uint32_t copy) {
+    static uint8_t* const all = static_cast<uint8_t*>(std::calloc(kFilmCopies, kFilmRoom));
+    return all + copy % kFilmCopies * kFilmRoom;
+}
+const uint8_t* film_copy(uint32_t addr, size_t size) {
+    const uint32_t at = addr - kFilmBase;
+    return at < kFilmCopies * kFilmRoom && size <= kFilmCopies * kFilmRoom - at ? film_room(0) + at : nullptr;
+}
+std::atomic<int> unlock_all{std::getenv("FEPOR_UNLOCK") ? 1 : 0};
 std::atomic<uint16_t> pad_shake[kPads]{};
 bool (*keyboard_ask)(const KeyboardAsk&) = nullptr;
 std::atomic<bool> keyboard_open{false};
@@ -215,6 +248,32 @@ int port_of(Context& c, uint32_t ea) {
     return 0;
 }
 
+/// Reads a controller of the console. r3: the device, with its port at 10 and at 20 what a DualShock 2 would have sent:
+/// buttons at 22 and 23 (a pressed one is 0), how hard at 28. The GameCube filled in L1 and R1 only.
+void read_device(Context& c) {
+    const uint32_t device = c.r[3], port = get(c, device + 0x10);
+    f_8000b97c_exact(c);
+    if (port >= uint32_t(rt::kPads) || !get(c, device + 0x18)) return;
+    uint8_t* const d = at(c, device + 0x20);
+    constexpr struct { uint32_t bit; uint8_t place; } kShoulders[] = {
+        {rt::kPlayL1, 0x10}, {rt::kPlayR1, 0x11}, {rt::kPlayL2, 0x12}, {rt::kPlayR2, 0x13}};
+    constexpr uint32_t kAll = rt::kPlayL1 | rt::kPlayR1 | rt::kPlayL2 | rt::kPlayR2;
+    const uint32_t pad = play_pad[port].load(std::memory_order_relaxed);
+    uint32_t down = pad & rt::kPlayPadFromGame ? ~uint32_t(d[3]) & kAll : pad & kAll;
+    down |= rt::script_shoulders[port].load(std::memory_order_relaxed);  // tests
+    d[3] = uint8_t((d[3] | kAll) & ~(down & kAll));
+    for (const auto& s : kShoulders) d[s.place] = down & s.bit ? 255 : 0;
+    // The library of the console cuts the right stick off at 58% of its way, less in the corners, and the first 12%
+    // do nothing. The camera gets all of it, like from a DualShock 2: x at 4, y at 5, down is more.
+    const uint16_t stick = rt::right_stick[port].load(std::memory_order_relaxed);
+    float x = float(stick & 0xFF) - 128, y = float(stick >> 8) - 128;
+    const float way = std::sqrt(x * x + y * y) / 127, full = std::clamp((way - 0.08f) / (0.95f - 0.08f), 0.0f, 1.0f);
+    const float scale = way > 0 ? full / way : 0;
+    if (rt::turn_x.load(std::memory_order_relaxed)) x = -x;
+    if (rt::turn_y.load(std::memory_order_relaxed)) y = -y;
+    d[4] = uint8_t(std::clamp(128 + x * scale, 0.0f, 255.0f)), d[5] = uint8_t(std::clamp(127 - y * scale, 0.0f, 255.0f));
+}
+
 /// The buttons of a controller (36 bytes) in the PS2 layout, at `to`.
 void play_layout(Context& c, uint32_t from, uint32_t to) {
     const int port = port_of(c, from);
@@ -251,6 +310,46 @@ bool is_editor(Context& c, uint32_t object) {
     return name == kGoalEditor || name == kRailEditor;
 }
 
+/// Their code is the one for the GameCube: L raises, R lowers, and with Z they zoom. On the PlayStation 2 and
+/// here L1 raises, L2 lowers, and R1 and R2 zoom.
+void editor_layout(Context& c, uint32_t from, uint32_t to) {
+    using namespace rt;
+    std::memcpy(at(c, to), at(c, from), 0x24);
+    const uint32_t old = get(c, from + 0x1C);
+    uint32_t now = old & ~(kPlayL1 | kPlayR1 | kPlayL2 | kPlayR2 | kPlayZ);
+    if (old & kPlayR1) now |= kPlayZ | kPlayL1;
+    else if (old & kPlayR2) now |= kPlayZ | kPlayR1;
+    else if (old & kPlayL1) now |= kPlayL1;
+    else if (old & kPlayL2) now |= kPlayR1;
+    put(c, to + 0x1C, now);
+    uint8_t* const p = at(c, to);
+    p[13] = now & kPlayL1 ? 255 : 0, p[14] = now & kPlayR1 ? 255 : 0, p[15] = p[16] = 0, p[25] = now & kPlayZ ? 255 : 0;
+}
+
+// Create-a-Park the same way. r3: the cursor, with the controller at 1c (held at 1c, just pressed at 20) and at
+// 2c what to do, one bit each.
+void park_buttons(Context& c) {
+    using namespace rt;
+    constexpr uint32_t kShoulders = kPlayL1 | kPlayR1 | kPlayL2 | kPlayR2 | kPlayZ;
+    constexpr uint32_t kRaise = 0x80, kLower = 0x100, kZoomIn = 0x4000, kZoomOut = 0x2000;
+    constexpr uint32_t kLeftUp = 0x1, kLeftDown = 0x8000, kRightUp = 0x800, kRightDown = 0x1000;  // the ends of a gap
+    const uint32_t cursor = c.r[3], pad = get(c, cursor + 0x1C), todo = get(c, cursor + 0x2C) + 0x60;
+    const uint32_t held = get(c, pad + 0x1C), pressed = get(c, pad + 0x20);
+    put(c, pad + 0x1C, held & ~kShoulders);
+    put(c, pad + 0x20, pressed & ~kShoulders);
+    f_801e3a30_exact(c);
+    put(c, pad + 0x1C, held);
+    put(c, pad + 0x20, pressed);
+    uint32_t what = get(c, todo);
+    if (pressed & kPlayL1) what |= kRaise | kLeftUp;
+    if (pressed & kPlayL2) what |= kLower | kLeftDown;
+    if (pressed & kPlayR1) what |= kRightUp;
+    if (pressed & kPlayR2) what |= kRightDown;
+    if (held & kPlayR1) what |= kZoomIn;
+    else if (held & kPlayR2) what |= kZoomOut;
+    put(c, todo, what);
+}
+
 bool level_loading = false;  // tests
 bool in_layout = false;  // skater_input() already changed the buttons
 
@@ -267,9 +366,8 @@ void skater_input(Context& c) {
         rt::log_printf("raw pad: %s\n", line);
     }
 #endif
-    if (is_editor(c, get(c, c.r[3] + 0xC))) return f_800bff04_exact(c);
     Scratch s(c, 64);
-    play_layout(c, c.r[4], s.at);
+    (is_editor(c, get(c, c.r[3] + 0xC)) ? editor_layout : play_layout)(c, c.r[4], s.at);
     c.r[4] = s.at;
     in_layout = true;
     f_800bff04_exact(c);
@@ -306,9 +404,9 @@ void skater_pad(Context& c) {
         next_camera(c, uint32_t(player));
         c = saved;
     }
-    if (in_layout || is_editor(c, get(c, c.r[3] - 0x18))) return f_8017cdf4_exact(c);
+    if (in_layout) return f_8017cdf4_exact(c);
     Scratch s(c, 64);
-    play_layout(c, c.r[4], s.at);
+    (is_editor(c, get(c, c.r[3] - 0x18)) ? editor_layout : play_layout)(c, c.r[4], s.at);
     c.r[4] = s.at;
     f_8017cdf4_exact(c);
 }
@@ -319,7 +417,7 @@ void skater_pad(Context& c) {
 // R2 (revert, switch, nollie, pressure, spins in manuals), and for both at once for spine transfers, acid drops and
 // hops along a lip. The triggers for the PlayStation 2 are still in the scripts.
 
-constexpr uint32_t kNameL1 = 0x26B0C991u, kNameL2 = 0xBFB9982Bu, kNameZ = 0x9D2D8850u;
+constexpr uint32_t kNameL1 = 0x26B0C991u, kNameL2 = 0xBFB9982Bu;
 
 
 // r3, r4: a trick. Gives the buttons that start it: an array such as [Press, R2, 200].
@@ -328,9 +426,6 @@ void find_trigger(Context& c) {
     const uint32_t trick = c.r[3], params = c.r[4];
     f_800acc10_exact(c);
     if (get(c, kPlatform) != kGameCube) return;
-    // Off the board stays on Z: input.cpp makes it from L + R.
-    const uint32_t found = c.r[3];
-    if (found && get(c, found + 0xC) > 1 && get(c, get(c, found + 4) + 4) == kNameZ) return;
     put(c, kPlatform, kPlayStation2);
     c.r[3] = trick, c.r[4] = params;
     f_800acc10_exact(c);
@@ -395,7 +490,11 @@ uint8_t* next_token(uint8_t* p) {
 
 /// A text in a script: n bytes with the zero at the end. The new words are never longer; zeros fill the rest.
 void this_console(char* text, uint32_t n) {
-    constexpr const char* kWords[][2] = {{"nintendo gamecube", "Nintendo Switch"}, {"memory card", "microSD"}, {" in slot a", ""}};
+    constexpr const char* kWords[][2] = {{"nintendo gamecube", "Nintendo Switch"}, {"memory card", "microSD"}, {" in slot a", ""},
+        {"licensed by nintendo", ""},
+        // The help of the editors, with L1, R1, L2 and R2 as e to h.
+        {"\\be/\\bf=raise/lower", "\\be/\\bg=Raise/Lower"}, {"\\b9+\\be/\\bf=zoom", "\\bf/\\bh=Zoom"},
+        {"\\be+\\bf=reset", "\\bg=Reset"}, {"\\be/\\bf + \\b7/\\b4  = adjust", "\\be/\\bg/\\bf/\\bh = Adjust"}};
     const char* const end = std::find((const char*)text, (const char*)text + n, '\0');
     std::string t((const char*)text, end), low = t;
     for (char& l : low) l = char(std::tolower((unsigned char)l));
@@ -407,7 +506,7 @@ void this_console(char* text, uint32_t n) {
     // "Saving data. Do not touch the ..., or the POWER Button.": the title says it already.
     if (const size_t i = low.find(" do not touch the"); i != std::string::npos && low.find("power button.", i) != std::string::npos)
         t.resize(t.find('%') < i ? i : 0);
-    if (t.size() < size_t(end - text)) {
+    if (t.size() <= size_t(end - text) && t != std::string((const char*)text, end)) {
         std::memset(text, 0, n);
         std::memcpy(text, t.data(), t.size());
     }
@@ -458,6 +557,7 @@ struct {
     bool all = true;                // loading takes everything from a file, not only its skater
     bool next = false, now = false;  // the next list of files is skipped; it was
     bool automatic = false;         // the autosave is running
+    bool asked = false;             // "Do you want to save now?" was answered: no autosave before the next goal or level
 } g_story;
 
 // SaveToMemoryCard of the scripts. True only when the file is really on the microSD card; the autosave does
@@ -492,6 +592,33 @@ void sections_to_load(Context& c) {
     all.restore();
     f_80130100_exact(c);
 }
+// The sound frame's part of the music player. When its decoded samples have run out for about 32 ms, it plays
+// silence until the decoder gets its next block. But the ring may be full before the decoder is through with the
+// block it has: then each waits for the other, and the rest of the piece is silent. A GameCube did not stop for that
+// long, a keyboard of the Switch or a slow frame does. Here it goes on as soon as enough samples are there,
+// or the decoder has stopped.
+// r13-6AEC: playing; -6B0C, -6B08, -6B04: the ring's size, where the decoder writes, where it is played;
+// -6ACC: samples played since the start.
+void music_frame(Context& c) {
+    constexpr uint32_t kEnough = 4096, kWaits = 20, kLost = 3 * 512;  // samples; sound frames of 5 ms; samples
+    static struct { bool on = false; uint32_t at = 0, played = 0, written = 0, same = 0; } dry;
+    const uint32_t base = c.r[13] - 0x10000u, playing = base + 0x9514, ring = base + 0x94F4, writes = base + 0x94F8, plays = base + 0x94FC, count = base + 0x9534;
+    const bool was = get(c, playing) != 0;
+    if (dry.on && (get(c, plays) != dry.at || get(c, count) < dry.played)) dry.on = false;  // another piece, or none
+    if (dry.on && was) put(c, count, dry.played), dry.on = false;  // the game's own way: with the decoder's next block
+    if (dry.on) {
+        const uint32_t w = get(c, writes), p = get(c, plays), ready = w >= p ? w - p : get(c, ring) - (p - w);
+        dry.same = w == dry.written ? dry.same + 1 : 0, dry.written = w;
+        if (ready >= kEnough || (ready >= 512 && dry.same >= kWaits)) {
+            rt::log_printf("music: goes on after %u ms without samples\n", unsigned((get(c, count) - dry.played) / 48));
+            put(c, count, dry.played), put(c, playing, 1);
+            dry.on = false;
+        }
+    }
+    const bool before = get(c, playing) != 0;
+    f_800fec80_exact(c);
+    if (before && !get(c, playing)) dry = {true, get(c, plays), get(c, count) - std::min(get(c, count), kLost)};
+}
 // Music and voices go on during an autosave.
 void pause_music(Context& c) {
     if (!g_story.automatic) f_800e6e94_exact(c);
@@ -506,6 +633,7 @@ struct {
     std::mutex mutex;
     bool accepted = false;
     std::string text;
+    bool failed = false;
 } g_typed;
 
 // A command for the port's scripts (scripts/port.qs). r3: its parameters, r4: the script that runs it, with
@@ -528,8 +656,12 @@ void port_command(Context& c) {
         if (yes) put_text(c, script, name_of("quick_name"), g_story.file);
     } else if (is("forget")) {
         g_story.file.clear();
+    } else if (is("save_asked")) {
+        g_story.asked = true;
+    } else if (is("save_unasked")) {
+        g_story.asked = false;
     } else if (is("autosave_on")) {
-        yes = rt::autosave.load(std::memory_order_relaxed) != 0;
+        yes = rt::autosave.load(std::memory_order_relaxed) != 0 && !g_story.asked;
     } else if (is("autosave_begin") || is("autosave_end")) {
         g_story.automatic = is("autosave_begin");
     } else if (is("card_busy")) {
@@ -548,12 +680,38 @@ void port_command(Context& c) {
         if (!yes) rt::keyboard_open = false;
     } else if (is("keyboard_closed")) {
         yes = !rt::keyboard_open.load();
+    } else if (is("keyboard_failed")) {
+        const std::lock_guard<std::mutex> lock(g_typed.mutex);
+        yes = g_typed.failed;
     } else if (is("keyboard_text") || is("keyboard_cancelled")) {
         const std::lock_guard<std::mutex> lock(g_typed.mutex);
-        yes = g_typed.accepted == is("keyboard_text");
+        yes = !g_typed.failed && g_typed.accepted == is("keyboard_text");
         if (yes && g_typed.accepted) put_text(c, script, name_of("typed"), g_typed.text);
     }
     c.r[3] = yes;
+}
+
+// ---- "Unlock everything" ----
+
+// The numbers of global_flags.q that unlock something. 406 is a film, but also the 4:3 picture.
+bool unlock_flag(uint32_t f) {
+    const auto in = [f](uint32_t a, uint32_t b) { return f >= a && f <= b; };
+    return in(10, 18) || in(101, 113) || in(120, 157) || in(161, 182) || in(200, 212) || f == 286 || f == 299 ||
+           in(400, 402) || f == 405 || in(409, 414) || in(450, 458);
+}
+// GetGlobalFlag of the scripts. r4: the script. Nothing is set, so nothing gets into a save.
+void global_flag(Context& c) {
+    const uint32_t params = c.r[3], script = c.r[4], flag = param_number(c, params, 0x2E0B1465u, 0, f_800f1d8c);
+    // To the story, "the secret level is unlocked" means that its ending was seen: it gets the true answer.
+    const uint32_t name = get(c, script + 0xC8);
+    const bool story = name == name_of("movies_stageswitch_goingtoericsave_frommovie") ||
+                       name == name_of("eric_stageswitch_goingtogameover") || name == name_of("select_team_movies_done");
+    if (rt::unlock_all.load(std::memory_order_relaxed) && unlock_flag(flag) && !story) {
+        c.r[3] = 1;
+        return;
+    }
+    c.r[3] = params, c.r[4] = script;
+    f_801279cc_exact(c);
 }
 
 // ---- Rumble ----
@@ -577,12 +735,29 @@ void rename_script(uint8_t* p) {
         RENAME(launch_beat_goal_save_game_sequence), RENAME(retry_launch_pause_menu_save_game_sequence),
         RENAME(retry_launch_options_menu_save_game_sequence), RENAME(retry_launch_beat_goal_save_game_sequence),
         RENAME(launch_files_menu), RENAME(mcmess_overwritesuccessful), RENAME(make_sprite_menu_item), RENAME(reset_career),
-        RENAME(goal_cam_anim_post_success), RENAME(change_level), RENAME(goal_want_to_save), RENAME(create_onscreen_keyboard)};
+        RENAME(goal_cam_anim_post_success), RENAME(goal_want_to_save), RENAME(change_level), RENAME(create_onscreen_keyboard),
+        RENAME(career_autoload_launch_current_level), RENAME(make_theme_menu_item)};
 #undef RENAME
     uint32_t name;
     std::memcpy(&name, p + 1, 4);
     for (const auto& k : kNames)
         if (k.from == name) std::memcpy(p + 1, &k.to, 4);
+}
+
+/// Buttons by name where the scripts ask for others on the GameCube. p: a name, last: the name before it.
+void ps2_button(uint8_t* p, uint8_t* last, uint32_t script) {
+    constexpr struct { uint32_t script, before, name, now; bool change_before; } kNames[] = {
+        {0, name_of("z"), name_of("pad_alt"), name_of("right_trigger_full"), true},                    // menus: zoom
+        {0, name_of("right_trigger_half"), name_of("pad_alt2"), name_of("left_trigger_full"), true},  // and reset
+        {0, 0, name_of("Trigger_L1"), name_of("Trigger_L2"), false},                                  // walking: camera
+        {name_of("cas_pull_back_camera"), name_of("ControllerPressed"), name_of("z"), name_of("R2"), false},
+        {name_of("posmenu_reset_uv"), name_of("ControllerPressed"), name_of("L1"), name_of("L2"), false}};
+    uint32_t name, before = 0;
+    std::memcpy(&name, p + 1, 4);
+    if (last) std::memcpy(&before, last + 1, 4);
+    for (const auto& k : kNames)
+        if (k.name == name && (!k.script || k.script == script) && (!k.before || k.before == before))
+            std::memcpy((k.change_before ? last : p) + 1, &k.now, 4);
 }
 
 // r3: the name of a script file, r4: its tokens. The scripts for 4:3 and for black bars become the one for
@@ -597,11 +772,16 @@ void load_script(Context& c) {
         uint8_t before = 0;
         uint32_t script = 0;  // the one that the token is in
         uint8_t* line = at(c, c.r[4]);
+        uint8_t* name_before = nullptr;
         bool drop = false;
         for (uint8_t *p = line, *next; (next = next_token(p)); before = *p, p = next) {
             if (before == 0x23 && *p == 0x16) {
                 std::memcpy(&script, p + 1, 4);
                 rename_script(p);
+            }
+            if (*p == 0x16) {
+                ps2_button(p, name_before, script);
+                name_before = p;
             }
             if (*p == 0x17) shorter_wait(p, script);
             if (*p == 0x01 || *p == 0x02) {  // the end of a line
@@ -974,6 +1154,8 @@ void start_screen(Context& c) {
     // Tests: FEPOR_WIDE=0 starts in 4:3.
     const char* wide = std::getenv("FEPOR_WIDE");
     put(c, 0x8034E474u, !wide || *wide != '0');
+    if (!wide || *wide != '0') putf(c, 0x80406B98u, 16.f / 9);
+    rt::aspect_known = true;
     // Messages of the program itself: errors of the disc, names of the cards.
     for (const auto [from, to] : {std::pair{0x802D9C00u, 0x802DA000u}, std::pair{0x802E2C98u, 0x802E2D00u}})
         for (uint32_t ea = from; ea < to;) {
@@ -1008,6 +1190,43 @@ void hide_loading(Context& c) {
     if (rt::loading.load(std::memory_order_relaxed))
         rt::log_printf("loading: %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - loading_since).count());
     rt::loading.store(false, std::memory_order_relaxed);
+}
+
+// Draws a picture of a film. r7: the picture, its width and height at 4 and 6, its planes Y, U and V at 8, c and 10.
+void draw_film(Context& c) {
+    static uint32_t copy = 0;
+    const uint32_t picture = c.r[7], size = get(c, picture + 4), pixels = (size >> 16) * (size & 0xFFFF);
+    if (!pixels || pixels / 2 * 3 > rt::kFilmRoom) return f_800ec1f4_exact(c);
+    Scratch other(c, 0x20);  // the same picture, with the copy's planes
+    std::memcpy(at(c, other.at), at(c, picture), 0x14);
+    copy = (copy + 1) % rt::kFilmCopies;
+    for (uint32_t i = 0, to = 0; i < 3; i++) {
+        const uint32_t bytes = i ? pixels / 4 : pixels;
+        std::memcpy(rt::film_room(copy) + to, at(c, get(c, picture + 8 + i * 4)), bytes);
+        put(c, other.at + 8 + i * 4, rt::kFilmBase + copy * rt::kFilmRoom + to);
+        to += bytes;
+    }
+    c.r[7] = other.at;
+    f_800ec1f4_exact(c);
+}
+
+// The library's work for a sound frame. r3: what the frame came late, in cycles of the sound chip. When too few are
+// left the library drops voices, and the film player frees such a voice again: the list of the free ones then leads
+// back to itself, and the game stands still here. The port mixes on the processor and needs no voice dropped.
+void sound_frame(Context& c) {
+    c.r[3] = 0;
+    put(c, c.r[13] - 0x66F8, 0x7FFFFFFF);  // how much work a frame may have
+    f_8021da70_exact(c);
+}
+
+// SetCurrentSkaterProfile of the scripts: 1 while the second player chooses. Next to a console with its own Joy-Cons
+// on, the other controller is the second player's from then on.
+void pick_profile(Context& c) {
+    const uint32_t params = c.r[3];
+    const bool second = param_number(c, params, 0, 0) == 1;
+    c.r[3] = params;
+    if (rt::second_picks.exchange(second) != second) rt::log_printf("input: %s player chooses\n", second ? "second" : "first");
+    f_80123930_exact(c);
 }
 
 // PlayMovie of the scripts. Those of the start are skipped once each: the menu can still show them.
@@ -1058,7 +1277,9 @@ void play_film(Context& c) {
     }
     rt::log_printf("film: %s\n", name.c_str());
     const bool was_loading = rt::loading.exchange(false, std::memory_order_relaxed);
+    rt::display_movie(true);
     f_80115b78_exact(c);
+    rt::display_movie(false);
     if (was_loading) rt::loading.store(true, std::memory_order_relaxed);
 }
 
@@ -1075,6 +1296,12 @@ void launch_level(Context& c) {
     }
     rt::log_printf("level: %08x\n", c.r[4]);
     level_loading = c.r[4] != 0x9F2BAFB7u;  // the shop behind the menus
+    const Context before = c;
+    f_8011df00(c);  // InSplitScreenGame
+    rt::two_players = level_loading && c.r[3];
+    rt::second_picks = false;
+    c = before;
+    rt::log_printf("level: %d player(s)\n", rt::two_players ? 2 : 1);
     f_80137948_exact(c);
 }
 
@@ -1098,7 +1325,7 @@ void menu_glyph(Context& c) {
     const char what = (char)*at(c, c.r[3]);
     f_80045ca0_exact(c);
     // Spine transfer and its like: L + R on the GameCube, R2 on the PlayStation 2.
-    if (what == 'l') c.r[3] = 'h';
+    if (what == 'l' || what == 'j') c.r[3] = 'h';  // j: the zoom of the skater's editors
     if (raw_meta) return;
     if (c.r[3] >= '0' && c.r[3] <= '3') c.r[3] = kMenuGlyph[c.r[3] - '0'];
     else if (c.r[3] == '9') c.r[3] = kMenuZ;
@@ -1123,13 +1350,20 @@ bool other_buttons(Context& c, uint32_t text, char* out) {
     if (!first || std::strlen(in) > kMostText / 2) return false;
     const bool play = !tool_help(in);
     char* const end = out + kMostText - 16;
-    bool changed = false;
+    const char* const begin = out;
+    const bool help = std::strchr(first, '=');  // a line that says what the buttons do
+    bool changed = false, tight = false;
     while (*in && out < end) {
         if (*in != '\\' || (in[1] != 'b' && in[1] != 'B') || !in[2]) {
             *out++ = *in++;
             continue;
         }
         const char is = in[2];
+        if (help && out - begin > 1 && (out[-1] == ' ' ? out[-2] != ' ' && out[-2] != '/' : std::isalnum((unsigned char)out[-1]))) {
+            if (out[-1] != ' ') *out++ = ' ';  // away from the word before it
+            *out++ = ' ';
+            changed = true;
+        }
         *out++ = '\\';
         *out++ = 'b';
         in += 3;
@@ -1143,7 +1377,13 @@ bool other_buttons(Context& c, uint32_t text, char* out) {
             *out++ = 'i';  // L + R
             changed = true;
         } else *out++ = is;
+        if (*in == '=') {  // "=Accept" touches the picture of the button: "= Accept" with room around it, as the menus write it
+            for (const char ch : {' ', '=', ' '}) *out++ = ch;
+            in += in[1] == ' ' ? 2 : 1;
+            changed = tight = true;
+        }
     }
+    if (tight) *out++ = ' ';  // each of these may be a piece of its own, right before the next button
     *out = 0;
     return changed;
 }
@@ -1154,6 +1394,9 @@ void round_buttons(Context& c) {
     if (!font) return;
     const uint32_t table = get(c, font + 8);
     if (get(c, table + 0x10) != 0x00200016u) return;  // done, or another font
+#ifndef __SWITCH__
+    if (std::getenv("FEPOR_TEXT_LOG")) for (uint32_t g = 0; g < 24; g++) std::fprintf(stderr, "glyph %u: %.1f %.1f..%.1f %.1f size %08x above %08x\n", g, getf(c, table + g * 24) * 256, getf(c, table + g * 24 + 4) * 64, getf(c, table + g * 24 + 8) * 256, getf(c, table + g * 24 + 12) * 64, get(c, table + g * 24 + 16), get(c, table + g * 24 + 20));
+#endif
     const auto set = [&](uint32_t glyph, float x, float y, uint32_t above = 0x16) {
         constexpr float kSize = 21;
         putf(c, table + glyph * 24, x / 256);
@@ -1165,8 +1408,10 @@ void round_buttons(Context& c) {
     };
     set(0, 6.5f, 1.5f);
     set(2, 57, 1.5f);
-    set(16, 207.5f, 33.5f, 0x13);  // no picture of these on the GameCube: button_pictures.cpp draws ZL and ZR there
-    set(17, 232.5f, 33.5f, 0x13);
+    // The middle of all of them is as high above the line as that of A and B: 11.5.
+    for (const uint32_t glyph : {14u, 15u, 18u}) put(c, table + glyph * 24 + 20, 0x15u << 16);  // L, R, L + R
+    set(16, 207.5f, 33.5f);  // no picture of these on the GameCube: button_pictures.cpp draws ZL and ZR there
+    set(17, 232.5f, 33.5f);
 }
 
 // r3: the font, r4: the text, r5 and r6: its size.
@@ -1190,11 +1435,14 @@ struct Place {
     bool keep = false;
     bool over = false;  // not drawn any more
     bool own = false;  // sprites: towards their own middle, for marks on something as wide as the screen
+    bool row = false;  // a tile of the bar behind the titles
+    bool flush = false;  // sprites: right against the right edge
+    bool shown = false;  // never hidden beside the screen: a long line may begin left of it, and comes back when narrowed
     uint32_t element = 0;
 };
 std::unordered_map<uint32_t, Place> places;  // by address of the text or sprite
 bool narrow = false;
-float narrow_towards = 0;
+float narrow_towards = 0, narrow_scale = .75f;
 
 /// "Saving...": two seconds. Cutscenes stop the script that takes it away.
 bool corner_over(uint32_t element) {
@@ -1207,6 +1455,10 @@ bool corner_over(uint32_t element) {
 }
 
 /// Goes through the screen elements: next sibling at 60, first child at 54, name at 18, place at 8C, width at 150.
+constexpr float kTitleSide = 60;  // titles and lists at the left edge, with room for the star before the title
+bool stats_menu = false, stats_seen = false;
+bool second_panel = false, second_seen = false;  // the panel of a second player is there; the walk through the elements finds it
+
 void find_places(Context& c, uint32_t first, Place place, int depth, float left, int& most) {
     const auto ok = [](uint32_t p) { return p >= 0x80400000u && p < 0x82000000u && !(p & 3); };
     for (uint32_t e = first; ok(e) && --most > 0; e = get(c, e + 0x60)) {
@@ -1216,6 +1468,7 @@ void find_places(Context& c, uint32_t first, Place place, int depth, float left,
         switch (const uint32_t name = get(c, e + 0x18)) {
         case name_of("player1_panel_container"):
         case name_of("player2_panel_container"):
+            if (name == name_of("player2_panel_container")) second_seen = true;
             edge = getf(c, e + 0x8C);
             here.towards = edge + .5f * getf(c, e + 0x150);
             break;
@@ -1236,8 +1489,9 @@ void find_places(Context& c, uint32_t first, Place place, int depth, float left,
         case name_of("mm_building"):
         case name_of("top_block_anchor"):
         case name_of("bottom_block_anchor"):
-        case name_of("top_bar_anchor"):
-        case name_of("grunge_anchor"): here.keep = true; break;
+        case name_of("grunge_anchor"):
+        case name_of("fade_out_anchor"): here.keep = true; break;  // the last: over the level when a menu takes its place
+        case name_of("top_bar_anchor"): here.keep = here.row = true; break;
         case name_of("selected_level_star"):
         case name_of("selected_level_star2"):
             here.keep = false;
@@ -1248,9 +1502,22 @@ void find_places(Context& c, uint32_t first, Place place, int depth, float left,
             here.own = true;
             break;
         case name_of("set_menu_container"): here.towards = 230; break;
+        case name_of("box_icon"):  // the two pieces at the right of the menus with a title
+        case name_of("box_icon_2"): here.flush = !here.own; break;
+        case name_of("menu_end_run_start_game"):  // the menu of two players: list and title at the left edge
+        case name_of("menu_end_run_change_levels"):
+        case name_of("menu_end_run_split_mode"):
+        case name_of("menu_end_run_quit"): here.towards = kTitleSide; break;
+        case name_of("submenu_title_anchor"):
+            if (second_panel || stats_menu) here.towards = kTitleSide;
+            break;
+        case name_of("right_bracket"): here.over = stats_menu; break;  // it would hang over the first bar
+        case name_of("stat_title"): stats_seen = true; break;
+        case name_of("console_message_vmenu"): here.towards = 0; break;  // messages at the left edge
         case name_of("helper_text_anchor"):
             here.towards = 320;
             here.own = false;
+            here.shown = true;
             break;
         default: (void)name;
         }
@@ -1268,19 +1535,79 @@ Place place_of(Context& c, uint32_t it) {
     if (frame != rt::g_stats.game_frames) {
         frame = rt::g_stats.game_frames;
         places.clear();
+        second_panel = std::exchange(second_seen, false);
         int most = 4000;
-        if (const uint32_t manager = get(c, 0x80405328u); manager >= 0x80400000u && manager < 0x82000000u) find_places(c, get(c, manager + 0x4C), {}, 0, 0, most);
+        if (const uint32_t manager = get(c, 0x80405328u); manager >= 0x80400000u && manager < 0x82000000u) {
+            find_places(c, get(c, manager + 0x4C), {}, 0, 0, most);
+            if (std::exchange(stats_seen, false) != stats_menu) stats_menu = !stats_menu, most = 4000, find_places(c, get(c, manager + 0x4C), {}, 0, 0, most), stats_seen = false;
+        }
     }
     const auto found = places.find(it);
     return found != places.end() ? found->second : Place{};
 }
 
+/// A text's shadow is drawn from a copy on the stack, a point or two beside the text. It goes where its text goes.
+Place place_of_text(Context& c, uint32_t it) {
+    if (const Place place = place_of(c, it); place.element) return place;
+    const uint32_t text = get(c, it + 0x14);
+    if (text < 0x80000000u || text >= 0x81FFF000u) return {};
+    const auto same = [&](uint32_t o) { return o == text || (o >= 0x80000000u && o < 0x81FFF000u && !std::strncmp((const char*)at(c, o), (const char*)at(c, text), 1024)); };
+    for (const auto& [other, place] : places)
+        if (same(get(c, other + 0x14)) && std::abs(getf(c, other + 0x18) - getf(c, it + 0x18)) < 6 && std::abs(getf(c, other + 0x1C) - getf(c, it + 0x1C)) < 6) return place;
+    return {};
+}
+
 /// What the game hides beside the screen must stay there: it only shrinks towards that edge.
 float hidden_side(float left, float right, float towards) { return right <= 0 ? 0 : left >= 640 ? 640 : towards; }
 
+/// Bars and frames are rows of tiles that the game puts up to half a pixel apart, or as much over each other: lines
+/// on a screen with more pixels than its own. A tile takes the edge of the one drawn before it.
+struct Tile {
+    float left, top, right, bottom;
+};
+struct TileEdges {
+    Tile was{}, now{};
+    bool on = false;
+} edges;
+
+void join_tiles(const Tile& tile, uint32_t look) {
+    constexpr float kNear = .75f;
+    constexpr size_t kMost = 32;
+    static struct { Tile was, now; uint32_t look; } seen[kMost];
+    static size_t next = 0, count = 0;
+    static uint64_t frame = ~0ull;
+    if (frame != rt::g_stats.game_frames) frame = rt::g_stats.game_frames, next = count = 0;
+    const auto near = [](float a, float b) { return std::abs(a - b) < kNear; };
+    edges = {tile, tile, true};
+    for (size_t i = 0; i < count; i++) {
+        const auto& o = seen[i];
+        if (o.look != look) continue;
+        if (near(tile.top, o.was.top) && near(tile.bottom, o.was.bottom)) {
+            if (near(tile.left, o.was.right)) edges.now.left = o.now.right;
+            else if (near(tile.right, o.was.left)) edges.now.right = o.now.left;
+            else continue;
+            edges.now.top = o.now.top, edges.now.bottom = o.now.bottom;
+        } else if (near(tile.left, o.was.left) && near(tile.right, o.was.right)) {
+            if (near(tile.top, o.was.bottom)) edges.now.top = o.now.bottom;
+            else if (near(tile.bottom, o.was.top)) edges.now.bottom = o.now.top;
+            else continue;
+            edges.now.left = o.now.left, edges.now.right = o.now.right;
+        }
+    }
+    seen[next] = {tile, edges.now, look};
+    next = (next + 1) % kMost, count = std::min(count + 1, kMost);
+}
+
 /// GXPosition3f of the flat pictures and a few others: f1 is x.
 void place_corner(Context& c) {
-    if (narrow) c.f[1].x = c.f[1].y = float(narrow_towards + (c.f[1].x - narrow_towards) * .75);
+    if (edges.on) {
+        const auto move = [](double at, float low, float high, float to_low, float to_high) {
+            return std::abs(at - low) < .02 ? double(to_low) : std::abs(at - high) < .02 ? double(to_high) : at;
+        };
+        c.f[1].x = c.f[1].y = move(c.f[1].x, edges.was.left, edges.was.right, edges.now.left, edges.now.right);
+        c.f[2].x = c.f[2].y = move(c.f[2].x, edges.was.top, edges.was.bottom, edges.now.top, edges.now.bottom);
+    }
+    if (narrow) c.f[1].x = c.f[1].y = std::round((narrow_towards + (c.f[1].x - narrow_towards) * narrow_scale) * 64) / 64;
     f_8001c8b4_exact(c);
 }
 
@@ -1305,13 +1632,13 @@ void draw_text(Context& c) {
         if (text) log_2d(c, "text", it, getf(c, it + 0x18), getf(c, it + 0x1C), 0, 0, (const char*)at(c, text));
 #endif
         if (rt::wide_picture() && text && *at(c, text)) {
-            const Place place = place_of(c, it);
+            const Place place = place_of_text(c, it);
             if (place.over) {
                 put(c, it + 0x14, text);
                 return;
             }
             narrow = !place.keep;
-            narrow_towards = hidden_side(getf(c, it + 0x18), getf(c, it + 0x18) + 40, place.towards);
+            narrow_towards = place.shown ? place.towards : hidden_side(getf(c, it + 0x18), getf(c, it + 0x18) + 40, place.towards);
         }
         f_80074508_exact(c);
         narrow = false;
@@ -1326,7 +1653,7 @@ void log_2d(Context& c, const char* kind, uint32_t it, float x, float y, float w
     if (!every || rt::g_stats.game_frames % every) return;
     const auto ok = [](uint32_t p) { return p >= 0x80400000u && p < 0x82000000u && !(p & 3); };
     std::string chain;
-    const Place place = place_of(c, it);
+    const Place place = kind[0] == 't' ? place_of_text(c, it) : place_of(c, it);
     char b[40];
     std::snprintf(b, sizeof b, " to %.0f%s", place.towards, place.keep ? " keep" : "");
     chain = b;
@@ -1355,19 +1682,41 @@ void draw_sprite(Context& c) {
     if (rt::wide_picture() && (x > 1 || x + w < 639)) {
         const Place place = place_of(c, s);
         narrow = !place.keep;
+        if (place.over) {
+            narrow = false;
+            return;
+        }
         narrow_towards = hidden_side(x, x + w, place.own ? x + .5f * w : place.towards);
+        if (place.flush) narrow_towards = (640 - (x + w) * narrow_scale) / (1 - narrow_scale);
         if (w >= 128 && std::abs(x) < 1) narrow_towards = 0;  // a backdrop at the edge
         if (w >= 128 && std::abs(x + w - 640) < 1) narrow_towards = 640;
     }
+    // Two things that the edge of a television hid. The bar behind the titles: four tiles of 147.2, 148 apart, which
+    // end at 591. And a black strip in the upper left corner.
+    if (rt::wide_picture() && w < 200) {
+        const Place place = place_of(c, s);
+        if (place.keep && !place.row && std::abs(x) < 1 && w < 40 && (size & 0xFFFF) == 256) return;
+        if (place.row && w > 140) {
+            narrow = true, narrow_scale = 160.f / w;
+            narrow_towards = (x * (160.f / 148) - x * narrow_scale) / (1 - narrow_scale);
+        }
+    }
+    if (const float sy = std::abs(getf(c, s + 0x24)), h = float(size & 0xFFFF) * sy; w > 4 && h > 3.5f && getf(c, s + 0x30) == 0 && (!place_of(c, s).own || place_of(c, s).keep)) {
+        const float y = getf(c, s + 0x18) - getf(c, s + 0x2C) * sy;
+        join_tiles({x, y, x + w, y + h}, get(c, s + 0x34));
+        // Create-a-park: the two lines over the bar with the names end 1.7 and 4.7 before the bar does.
+        if (const Place place = place_of(c, s); place.own && place.keep && h < 6 && w > 300 && std::abs(x + w - 606.5f) < 3) edges.now.right = 609.67f;
+    }
     f_80079cb0_exact(c);
-    narrow = false;
+    edges.on = false;
+    narrow = false, narrow_scale = .75f;
 }
 }  // namespace
 
-void fepor::rt::keyboard_answer(bool accepted, std::string text) {
+void fepor::rt::keyboard_answer(bool accepted, std::string text, bool failed) {
     {
         const std::lock_guard<std::mutex> lock(g_typed.mutex);
-        g_typed.accepted = accepted, g_typed.text = std::move(text);
+        g_typed.accepted = accepted, g_typed.text = std::move(text), g_typed.failed = failed;
     }
     keyboard_open = false;
 }

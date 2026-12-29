@@ -24,14 +24,19 @@ in Ryujinx. [docs/STATUS.md](docs/STATUS.md) has the details.
   screen
 - Controls like the PlayStation 2 version while skating, with Switch button pictures. L/R and ZL/ZR are
   separate
-- Two controllers, with rumble
+- Two controllers, with rumble. In handheld mode a second controller is player 2, and "2 Player" unlocks when
+  it connects
+- The game always starts at the main menu; "Continue Story" goes on with your last save
 - Create-a-Park holds several times more pieces (about 800 mixed ones, up to 2,480 small ones). Pieces can
   overlap and stand on uneven ground, and delete takes the newest one first
 - Save sizes are shown in KB and MB instead of blocks
-- Story mode saves by itself after goals, between chapters and when you leave a level (can be turned off).
+- Story mode saves by itself after goals and when you leave a level (can be turned off). Between chapters the
+  game asks, and saves nothing if you say no.
   "Save Game" overwrites your save in one press; "Save As New" makes another one
 - Names are typed on the Switch keyboard, and every Switch user has their own saves
 - The logos and films at the start can be skipped
+- "Unlock everything" in the Minus menu opens all levels, skaters and extras without changing your save
+- The right stick can be inverted, left/right and up/down separately (Minus menu, Game)
 - SMAA, anisotropic filtering, 1080p in handheld, and custom textures (`.dds` or `.png` files with Dolphin's
   names)
 
@@ -57,8 +62,7 @@ Useful `make` settings: `LLVMGOLD=/path/to/LLVMgold.so`, `CLANG_BIN=clang-20`, `
 
 ### Speed profile
 
-Without a Clang profile the game runs noticeably slower. In one test scene it was 33 to 56 FPS without and 40
-to 60 with. To record one, follow "Compiler profile" in [docs/STATUS.md](docs/STATUS.md), then build again.
+Without a Clang profile the game runs noticeably slower. To record one, follow "Compiler profile" in [docs/STATUS.md](docs/STATUS.md), then build again.
 `make` uses `out/pgo/thug.profdata` when it's there.
 
 ## Setup
@@ -88,6 +92,8 @@ While skating the buttons are where the PlayStation 2 has them:
 | L + R + Plus | restart (you lose unsaved progress) |
 
 In menus A confirms and B goes back.
+
+Create-a-Park: A places, B deletes, X / Y rotate, L raises and ZL lowers the ground, R zooms in and ZR out.
 
 ## Layout
 

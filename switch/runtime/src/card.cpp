@@ -286,7 +286,7 @@ struct MemCard::Impl {
     }
 
     void writer_loop() {
-        pin_thread("card writer", 1, -1);
+        pin_thread("card writer", help_core(1), four_cores() ? 0x3b : -1);
         std::vector<uint8_t> copy;
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {

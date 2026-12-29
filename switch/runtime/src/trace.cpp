@@ -157,7 +157,7 @@ bool log_append(const char* p, size_t len) {
 }
 
 void* log_writer(void*) {
-    pin_thread("log writer", 2, 0x3b);  // below the renderer on its core
+    pin_thread("log writer", help_core(2), 0x3b);  // below the renderer on its core
     for (;;) {
         // Short sleeps so a burst cannot fill the ring; one write per period.
         for (uint32_t ms = 0; ms < kLogPeriodMs; ms += 250) {

@@ -6,9 +6,13 @@
 
 namespace fepor_nx {
 
+inline bool in_triangles(DkPrimitive prim) {
+    return prim == DkPrimitive_Triangles || prim == DkPrimitive_TriangleStrip || prim == DkPrimitive_TriangleFan;
+}
+
 struct DrawCall {
     DrawCall(const Event& event, const DrawTraits& t)
-        : ev(event), st(*event.state), traits(t), map(event.map.get()), setup(event.setup.get()), viewport(event.state->viewport) {}
+        : ev(event), st(*event.state), traits(t), map(event.map), setup(event.setup), viewport(event.state->viewport) {}
     DrawCall(const DrawCall&) = delete;
 
     const Event& ev;
@@ -26,6 +30,8 @@ struct DrawCall {
     uint32_t stride = 0;
     uint32_t vertex_bytes() const { return uint32_t(vertexCount) * stride; }
     DkGpuAddr vertexAddr = 0;
+    const uint8_t* vertexCpu = nullptr;  // the same place for the CPU, for vertices that can join a run
+    bool stored = false;                 // in the mesh store
     bool indexed = false;  // 16-bit indices follow the vertices
 
     // Scissor in guest pixels (inclusive) and in output pixels.

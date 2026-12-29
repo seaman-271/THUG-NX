@@ -10,8 +10,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
-#include "in_between.h"
 #include "input.h"
 #include "renderer.h"
 #include "saltynx.h"
@@ -52,9 +52,12 @@ bool Renderer::begin_frame() {
     }
     if (needTexReset_) reset_textures();
     ++framesSinceReset_;
+    texRun_.serial = 0;  // every texture of a frame is looked up in it once: that keeps it (make_room)
+    if (framesSinceReset_ >= nextRoomCheck_) make_room(120);
     replacedInFrame_ = 0;
     for (DkMemBlock& block : s.largeUploads) destroy_block(block);
     s.largeUploads.clear();
+    s.spill = nullptr;
     if (!waiting_.empty()) show_replacements();
     planeMask_ = 0;
     read_gpu_timing(s);
@@ -75,10 +78,18 @@ bool Renderer::begin_frame() {
     s.meshNumber = 0;
     ++s.meshGeneration;
     if (s.meshCache.empty()) s.meshCache.reserve(1024);
+    meshStore_.next_frame();
+    if (meshStore_.nearly_full()) {
+        log_printf("render: mesh store emptied, %u KB, %u meshes\n", meshStore_.used() / 1024, (unsigned)meshStore_.meshes());
+        for (Slot& other : slots_) dkFenceWait(&other.fence, -1);
+        meshStore_.clear();
+        storeAnew_ = true;
+    }
     s.prevMapUbo = nullptr;
     s.hasFog = false;
     for (DirectEntry& entry : s.directCache) entry.valid = false;
 
+    if (std::exchange(storeAnew_, false)) dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_L2Cache);
     dkCmdBufBindImageDescriptorSet(cb, miscGpu_ + kMiscImageSet, kMaxImageDescs);
     dkCmdBufBindSamplerDescriptorSet(cb, miscGpu_ + kMiscSamplerSet, kNumSamplers);
     DkMultisampleState multisample{};
@@ -184,6 +195,8 @@ void Renderer::flush_data(Slot& s) {
         flushed = used;
     };
     flush(kMapOff, s.mapFlushed, s.dirtyMapEnd);
+    uint32_t from, bytes;
+    if (meshStore_.written(from, bytes)) dkMemBlockFlushCpuCache(storeMem_, from, bytes);
     flush(kUboOff, s.uboFlushed, s.uboUsed);
     flush(kVtxOff, s.vtxFlushed, s.vtxUsed);
     flush(kStagingOff, s.stagingFlushed, s.stagingUsed);
@@ -309,91 +322,26 @@ bool follow_display(Renderer& renderer) {
     return target == renderer.current_resolution() || (renderer.set_resolution(target) && renderer.resize());
 }
 
-// Hands events to the renderer, with a picture in between while the game runs at half rate.
-class Player {
-public:
-    explicit Player(Renderer& renderer) : renderer_(renderer) {}
-    bool play(std::vector<Event>& batch);
-
-private:
-    bool play_one(const Event& ev);
-    bool play_held();
-    bool has_time(uint64_t now);
-
-    Renderer& renderer_;
-    InBetween between_;
-    bool half_ = false;
-    uint64_t lastStep_ = 0;             // when the step before this one began
-    unsigned late_ = 0, resting_ = 0;  // in steps of 1/30 s
-    std::vector<Event> old_;
-
-public:
-    std::vector<Event>& old() { return old_; }  // to recycle
-};
-
-bool Player::play_one(const Event& ev) {
+bool play_one(Renderer& renderer, const Event& ev) {
     g_render_last_kind.store((int)ev.kind, std::memory_order_relaxed);
-    const bool present = ev.kind == EventKind::Present && !renderer_.drops(ev);
+    const bool present = ev.kind == EventKind::Present && !renderer.drops(ev);
     const uint64_t start = present ? armGetSystemTick() : 0;
-    if (!renderer_.handle(ev)) return false;
-    if (ev.kind == EventKind::Present) half_ = ev.half_rate;
+    if (!renderer.handle(ev)) return false;
     if (!present) return true;
     g_render_presents.fetch_add(1, std::memory_order_relaxed);
-    renderer_.note_present(armGetSystemTick() - start);
-    return follow_display(renderer_);
+    renderer.note_present(armGetSystemTick() - start);
+    return follow_display(renderer);
 }
 
-// The game waits for the renderer, so an extra picture must never slow it down. When
-// steps begin to come late there are none for two seconds.
-bool Player::has_time(uint64_t now) {
-    constexpr uint64_t kLate = 19200ull * 42;  // ticks; two refreshes are 33.4 ms
-    const bool late = lastStep_ && now - lastStep_ > kLate;
-    lastStep_ = now;
-    if (resting_) {
-        --resting_;
-        return false;
-    }
-    late_ = late ? late_ + 4 : late_ ? late_ - 1 : 0;
-    if (late_ >= 12) {
-        late_ = 0;
-        resting_ = 60;
-        return false;
-    }
-    return renderer_.has_gpu_time();
-}
-
-bool Player::play_held() {
-    if (has_time(armGetSystemTick()) && !renderer_.drops(between_.frame().back()))
-        if (const auto* middle = between_.build())
-            for (const Event* ev : *middle)
-                if (!play_one(*ev)) return false;
-    for (const Event& ev : between_.frame())
-        if (!play_one(ev)) return false;
-    between_.advance(old_);
-    if (!half_) {
-        between_.reset(old_);
-        lastStep_ = late_ = resting_ = 0;
-        const InBetween::Report r = between_.take_report();
-        log_printf("half rate: %u pictures in between, %u jumps, %u draws paired, %u not, %u of %u too far\n", r.pictures,
-                   r.jumps, r.paired, r.single, r.far, r.moving);
-    }
-    return true;
-}
-
-bool Player::play(std::vector<Event>& batch) {
+// Hands the events from group `from` on to the renderer.
+bool play(Renderer& renderer, const std::vector<EventGroup*>& groups, size_t from) {
     const uint64_t start = armGetSystemTick();
     bool ok = true;
-    const size_t count = batch.size();
-    for (size_t i = 0; ok && i < count;) {
-        if (!half_ && !between_.holding()) {
-            ok = play_one(batch[i++]);
-            continue;
-        }
-        i += between_.collect(batch, i);
-        if (between_.ready()) ok = play_held();
-    }
-    g_render_events.fetch_add(unsigned(count), std::memory_order_relaxed);
-    renderer_.note_busy(armGetSystemTick() - start);
+    unsigned count = 0;
+    for (size_t g = from; ok && g < groups.size(); g++)
+        for (size_t i = 0; ok && i < groups[g]->count; i++, count++) ok = play_one(renderer, groups[g]->events[i]);
+    g_render_events.fetch_add(count, std::memory_order_relaxed);
+    renderer.note_busy(armGetSystemTick() - start);
     return ok;
 }
 
@@ -414,19 +362,17 @@ bool run_renderer(std::shared_ptr<FrameQueue> queue, void (*on_ready)(), void (*
     input.start();
     log_printf("render: settings: internal resolution %s\n", resolution_label(renderer.current_resolution()));
     if (on_ready) on_ready();  // start the guest threads only after the renderer is up
-    Player player(renderer);
-    std::vector<Event> batch;
-    batch.reserve(512);
+    std::vector<EventGroup*> groups;  // the renderer may still look at them
     bool ok = true;
     while (appletMainLoop() && !queue->stopped() && !menu_state().quit.load(std::memory_order_relaxed)) {
         bool any = false;
         for (int pass = 0; ok && pass < 4; pass++) {
-            queue->take(batch);
-            if (batch.empty()) break;
+            const size_t before = groups.size();
+            if (!queue->take(groups)) break;
             any = true;
-            ok = player.play(batch);
-            queue->recycle(batch);  // returns the vertex buffers to the guest side
-            if (!player.old().empty()) queue->recycle(player.old());
+            ok = play(renderer, groups, before);
+            if (groups.size() >= 8) ok = renderer.let_go() && ok;
+            if (!renderer.holds_events()) queue->recycle(groups);
         }
         if (!ok) break;
         renderer.update_menu();

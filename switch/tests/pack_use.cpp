@@ -25,6 +25,7 @@ namespace fepor::rt {
 void log_printf(const char* f, ...) { va_list a; va_start(a, f); std::vfprintf(stderr, f, a); va_end(a); }
 uint64_t profile_ns() { return 0; }
 void pin_thread(const char*, int, int) {}
+bool four_cores() { return false; }
 }
 using Bytes = std::vector<uint8_t>;
 static uint32_t be(const uint8_t* p) { return uint32_t(p[0]) << 24 | p[1] << 16 | p[2] << 8 | p[3]; }

@@ -54,6 +54,12 @@ LLVMGOLD    ?= /usr/lib/LLVMgold.so
 ifeq ($(LTO),1)
 LTO_FLAGS := -flto=thin
 LTO_LINK  := -Wl,-plugin,$(LLVMGOLD) -Wl,-plugin-opt=thinlto -Wl,-plugin-opt=O3 -Wl,-plugin-opt=mcpu=cortex-a57
+# The hot code of the game is 200 functions in 50 MB. The parts of a function that the profile never saw go elsewhere
+# (HOT=1), and the functions that a console log shows running lie side by side (tools/hot_order.py).
+HOT ?= 1
+ifeq ($(HOT),1)
+LTO_LINK += -Wl,-plugin-opt=-enable-split-machine-functions -Wl,-plugin-opt=-mfs-psi-cutoff=0 -Wl,--section-ordering-file,hot_functions.ld
+endif
 endif
 ifeq ($(PGO),1)
 ifeq ($(wildcard $(PGO_PROFILE)),)
@@ -71,7 +77,7 @@ SHELL_OBJS := $(BUILD)/main.o $(BUILD)/log.o
 
 # Generated game code needs these flags too: -fwrapv and -fno-strict-aliasing
 # are the ones the MKDD-NX notes use for recompiled code.
-AOT_FLAGS := -O3 -funroll-loops -fomit-frame-pointer -ffp-contract=off -fno-math-errno -fexceptions -ffunction-sections -fdata-sections -MMD -MP \
+AOT_FLAGS := -O3 -fno-unroll-loops -fomit-frame-pointer -ffp-contract=off -fno-math-errno -fexceptions -ffunction-sections -fdata-sections -MMD -MP \
              -fwrapv -fno-strict-aliasing -Iinclude -Ithird_party/fepor
 AOT_SRC   := aot/probe.cpp aot/probe_stubs.cpp third_party/fepor/fp.cpp third_party/fepor/guest_shim.cpp
 AOT_OBJS  := $(addprefix $(BUILD)/aot/,$(notdir $(AOT_SRC:.cpp=.o)))
@@ -171,10 +177,10 @@ $(TRIM_STAMP): $(GEN_UNITS) ../tools/trim_calls.py ../tools/patch_units.py $(GEN
 $(TRIM_UNITS): $(TRIM_STAMP) ;
 
 $(BUILD)/gen/dispatch.o: $(GEN_DIR)/dispatch.cpp $(GEN_STAMP) | $(BUILD)/gen
-	$(SWITCH_CLANG) $(GEN_FLAGS) -w -I$(GEN_DIR) -c $< -o $@
+	$(SWITCH_CLANG) $(GEN_FLAGS) -Wno-everything -Wbackend-plugin -I$(GEN_DIR) -c $< -o $@
 
 $(BUILD)/gen/unit_%.o: $(TRIM_DIR)/unit_%.cpp include/fepor/ppc.h $(GEN_STAMP) | $(BUILD)/gen
-	$(SWITCH_CLANG) $(GEN_FLAGS) -w -I$(GEN_DIR) -c $< -o $@
+	$(SWITCH_CLANG) $(GEN_FLAGS) -Wno-everything -Wbackend-plugin -I$(GEN_DIR) -c $< -o $@
 
 $(BUILD)/gen: | $(BUILD)
 	mkdir -p $@
@@ -195,7 +201,7 @@ RUNTIME_MODULES := native clock trace machine boot disc_copy rvz zstd thug abi s
 GAME_RT_OBJ     := $(addprefix $(BUILD)/game/rt/,$(addsuffix .o,$(RUNTIME_MODULES)))
 GAME_RENDER_OBJ := $(addprefix $(BUILD)/game/render/,$(addsuffix .o, \
                    render_dk render_setup render_shaders render_textures texture_pack png_image render_draw render_sprites render_present render_effects smaa_tables \
-                   render_stats pc_profile render_join sprite_layout mesh_info image_pool frame_queue audio_out input keyboard users loading_art menu button_pictures save_cards in_between glow_run alpha_area saltynx))
+                   render_stats pc_profile render_join sprite_layout mesh_info image_pool frame_queue audio_out input keyboard users loading_art menu button_pictures save_cards glow_run alpha_area saltynx))
 GAME_MAIN_OBJ   := $(BUILD)/game/runtime_main$(if $(TEST),_test).o
 GAME_AOT_OBJ    := $(BUILD)/aot/fp.o
 # The game build links only the original (4:3) generated code set. Calls go
@@ -243,11 +249,11 @@ $(GAME_MAIN_OBJ): source/runtime_main.cpp $(SHADER_HEADER) $(GAME_FLAGS_STAMP) |
 	$(SWITCH_CLANG) $(GAME_CLANG_FLAGS) $(if $(TEST),-DTHUG_TEST) -c $< -o $@
 
 GAME_ICON ?= $(wildcard icon.jpg)
-$(GAME_TARGET).elf: $(GAME_OBJS) $(DEKO_STAMP)
-	$(CXX) $(LDFLAGS) $(LTO_LINK) -Wl,--gc-sections -Wl,-Map,$(BUILD)/$(GAME_TARGET).map $(filter-out $(DEKO_STAMP),$^) $(LIBDIRS) $(LIBS) -o $@
+$(GAME_TARGET).elf: $(GAME_OBJS) $(DEKO_STAMP) hot_functions.ld
+	$(CXX) $(LDFLAGS) $(LTO_LINK) -Wl,--gc-sections -Wl,-Map,$(GAME_TARGET).map $(filter-out $(DEKO_STAMP) hot_functions.ld,$^) $(LIBDIRS) $(LIBS) -o $@
 
 $(GAME_TARGET).nacp: Makefile | $(BUILD)
-	$(TOOLS)/nacptool --create "Tony Hawk's Underground" "THUG-Switch" "0.0.1" $@
+	$(TOOLS)/nacptool --create "Tony Hawk's Underground" "THUG-Switch" "1.0.0" $@
 
 $(GAME_TARGET).nro: $(GAME_TARGET).elf $(GAME_TARGET).nacp $(GAME_ICON) Makefile
 	$(TOOLS)/elf2nro $< $@ --nacp=$(GAME_TARGET).nacp$(if $(GAME_ICON), --icon=$(GAME_ICON))

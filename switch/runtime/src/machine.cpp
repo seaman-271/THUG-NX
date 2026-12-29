@@ -25,6 +25,7 @@ constexpr uint32_t kPageShift = 12;
 std::atomic<uint32_t> g_written[(fepor::kRamSize >> kPageShift) + 1];
 constexpr uint32_t kBlockShift = 16;
 std::atomic<uint32_t> g_written_blocks[(fepor::kRamSize >> kBlockShift) + 1];
+alignas(64) std::atomic<uint32_t> g_writes{1};  // all of them; a page holds the number of the last one that touched it
 }  // namespace
 }  // namespace fepor::rt
 
@@ -32,7 +33,8 @@ void fepor::memory_written(uint32_t ea, uint32_t n) {
     const uint32_t at = ea & 0x3FFFFFFFu;
     if (n == 0 || at >= kRamSize) return;
     const uint32_t last = (at + std::min(n, kRamSize - at) - 1) >> rt::kPageShift;
-    for (uint32_t p = at >> rt::kPageShift; p <= last; p++) rt::g_written[p].fetch_add(1, std::memory_order_release);
+    const uint32_t now = rt::g_writes.fetch_add(1, std::memory_order_acq_rel);
+    for (uint32_t p = at >> rt::kPageShift; p <= last; p++) rt::g_written[p].store(now, std::memory_order_release);
     // After the pages: who still sees the old number here also looks at the pages again later.
     const uint32_t end = last >> (rt::kBlockShift - rt::kPageShift);
     for (uint32_t b = at >> rt::kBlockShift; b <= end; b++)
@@ -51,9 +53,19 @@ uint64_t fepor::memory_stamp_blocks(uint32_t at, uint32_t n) {
 uint64_t fepor::memory_stamp(uint32_t at, uint32_t n) {
     if (n == 0 || at >= kRamSize) return 0;
     const uint32_t last = (at + std::min(n, kRamSize - at) - 1) >> rt::kPageShift;
-    uint64_t sum = 0;  // counters only grow, so the sum changes with each of them
+    uint64_t sum = 0;  // the numbers only grow, so the sum changes with each of them
     for (uint32_t p = at >> rt::kPageShift; p <= last; p++) sum += rt::g_written[p].load(std::memory_order_acquire);
     return sum;
+}
+
+uint32_t fepor::memory_writes() { return rt::g_writes.load(std::memory_order_acquire); }
+
+bool fepor::memory_older(uint32_t at, uint32_t n, uint32_t then) {
+    if (n == 0 || at >= kRamSize) return true;
+    const uint32_t last = (at + std::min(n, kRamSize - at) - 1) >> rt::kPageShift;
+    for (uint32_t p = at >> rt::kPageShift; p <= last; p++)
+        if (int32_t(rt::g_written[p].load(std::memory_order_acquire) - then) >= 0) return false;
+    return true;
 }
 
 #ifdef FEPOR_CHECK_NULL

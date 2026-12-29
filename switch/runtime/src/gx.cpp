@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iterator>
 #include <map>
 #include <tuple>
@@ -79,11 +80,21 @@ inline uint32_t load_be32(const uint8_t* p) {
 }
 
 // ---- CP registers (cp.rs)
+// Groups of registers as one number that changes with every write: the sum over the registers of a hash of each
+// and its value. The game goes back and forth between the same materials, and each is then found again.
+inline uint64_t state_part(uint32_t where, uint32_t value) {
+    uint64_t x = (uint64_t(where) << 32 | value) * 0x9E3779B97F4A7C15ull;
+    x ^= x >> 32;
+    x *= 0xD6E8FEB86659FD93ull;
+    return x ^ x >> 32;
+}
+
 struct Cp {
     uint32_t vcd_lo = 0, vcd_hi = 0;
     uint32_t vat_a[8] = {}, vat_b[8] = {}, vat_c[8] = {};
     uint32_t array_base[16] = {}, array_stride[16] = {};
     uint32_t mat_idx_a = 0, mat_idx_b = 0;
+    uint64_t material_key = 0;  // of the registers that material lists set (see MaterialLists), see state_part()
 
     // Whether load() would change nothing.
     bool has(uint8_t reg, uint32_t value) const {
@@ -101,7 +112,22 @@ struct Cp {
             default: return true;
         }
     }
+    uint32_t get(uint8_t reg) const {  // of_material() only
+        switch (reg & 0xF0) {
+            case 0x30: return mat_idx_a;
+            case 0x40: return mat_idx_b;
+            case 0x70: return vat_a[reg & 7];
+            case 0x80: return vat_b[reg & 7];
+            default: return vat_c[reg & 7];
+        }
+    }
+    // Not the arrays and the vertex layout: every model sets those.
+    static bool of_material(uint8_t reg) { return (reg >= 0x30 && reg < 0x50) || (reg >= 0x70 && reg < 0xA0); }
     void load(uint8_t reg, uint32_t value) {
+        if (of_material(reg) && !has(reg, value)) material_key += state_part(0x300 + reg, value) - state_part(0x300 + reg, get(reg));
+        set(reg, value);
+    }
+    void set(uint8_t reg, uint32_t value) {  // without the key
         const size_t n = reg & 0x0F;
         switch (reg & 0xF0) {
             case 0x30: mat_idx_a = value; break;
@@ -257,10 +283,18 @@ struct Xf {
     uint32_t regs[0x60] = {};
     uint32_t version = 1;      // bumps on every XF write; keys cached vertex decode setup
     uint32_t mat_version = 1;  // bumps on matrix memory writes; keys the matrix caches
+    uint64_t material_key = 0;  // of the registers that material lists set (see MaterialLists), see state_part()
+    uint64_t state_key = 0;    // viewport and projection
 
+    static bool of_material(size_t addr) { return addr >= 0x1000 && addr != 0x1008; }  // 1008: part of the vertex layout
     void write(size_t addr, uint32_t value) {
         // Do not invalidate cached setup for a redundant register upload.
         if (addr >= 0x1000 && addr < 0x1060 && regs[addr - 0x1000] == value) return;
+        // How many colours and coordinates a vertex has: every draw says it, and we know it from elsewhere.
+        if (addr == 0x1008) {
+            regs[8] = value;
+            return;
+        }
         // Models load the same matrices before each of their pieces.
         if (addr < 0x1000 && mem[addr] == value) return;
         if (addr < 0x500) mat_version++;
@@ -271,6 +305,9 @@ struct Xf {
         if (addr < 0x1000) {
             mem[addr] = value;
         } else if (addr >= 0x1000 && addr < 0x1000 + 0x60) {
+            const uint64_t change = state_part(uint32_t(addr), value) - state_part(uint32_t(addr), regs[addr - 0x1000]);
+            if (of_material(addr)) material_key += change;
+            if (addr >= 0x101A && addr <= 0x1026) state_key += change;
             regs[addr - 0x1000] = value;
         }
     }
@@ -330,6 +367,11 @@ struct Bp {
     uint32_t mask = 0xFFFFFFu;  // register 0xFE: the bits the next write changes
     int32_t tev_regs[4][4] = {};
     uint8_t konst[4][4] = {};
+    uint64_t state_key = 0;      // see state_part()
+    uint32_t tev_raw[2][8] = {};  // the last writes to registers 0xE0 to 0xE7: colours, constants
+
+    // Not the copies, tokens and palettes. The colours and constants share their registers: see write().
+    static bool of_state(size_t reg) { return (reg < 0x44 || reg >= 0x80) && (reg < kTevReg || reg >= kTevReg + 8); }
 
     static int32_t sext11(uint32_t v) {
         uint32_t x = v & 0x7FFu;
@@ -338,8 +380,20 @@ struct Bp {
 
     void write(size_t reg, uint32_t value) {
         value &= 0x00FFFFFFu;
+        if (regs[reg] != value && of_state(reg))
+            state_key += state_part(uint32_t(reg), value) - state_part(uint32_t(reg), regs[reg]);
+        if (reg >= kTevReg && reg < kTevReg + 8) {
+            const uint32_t raw = tev_raw[value >> 23 & 1][reg - kTevReg];
+            const uint32_t where = 0x100 + (value >> 23 & 1) * 8 + uint32_t(reg - kTevReg);
+            if (raw != value) state_key += state_part(where, value) - state_part(where, raw);
+        }
+        set(reg, value);
+    }
+    // Without the key: whoever calls this knows it.
+    void set(size_t reg, uint32_t value) {
         regs[reg] = value;
         if (reg >= kTevReg && reg < kTevReg + 8) {
+            tev_raw[value >> 23 & 1][reg - kTevReg] = value;
             const size_t i = (reg - kTevReg) / 2;
             const int32_t lo = sext11(value), hi = sext11(value >> 12);
             const bool is_konst = ((value >> 23) & 1) != 0;
@@ -739,7 +793,7 @@ struct Chan {
 // covers x 0..608 or 0..640 of the 2D picture, which 16:9 narrows. Reach the edges.
 void widen_layer(GxDrawCall& d) {
     if (d.vertices.size() != 4 || !d.vertices[0].pos[3]) return;
-    const float* vp = d.state.viewport;
+    const float* vp = d.state->viewport;
     float x[4], y[4];
     for (int i = 0; i < 4; i++) {
         const float* p = d.vertices[i].pos;
@@ -767,7 +821,7 @@ void cover_wide_picture(GxDrawCall& d) {
     if (d.vertices.empty()) return;
     const float w = d.vertices[0].pos[3];
     if (!(w > 0.0f)) return;
-    const float* vp = d.state.viewport;
+    const float* vp = d.state->viewport;
     float low[2] = {1e9f, 1e9f}, high[2] = {-1e9f, -1e9f};
     for (const auto& v : d.vertices) {
         if (v.pos[3] != w) return;
@@ -1114,6 +1168,20 @@ __attribute__((noinline)) void read_i8_clamped(const uint8_t* ram, uint32_t base
     for (size_t i = 0; i < n; i++) dst[i] = read_comp(src, slen, i, Comp::I8, shift);
 }
 
+// Positions. Walls have layers in the same plane, and the later one must win at equal depth: so the vertices of
+// both layers have to come out the same to the last bit, whether they are transformed here or by one of the
+// shaders (map.vert, rigid5.vert). All of them take these steps, in this order. A fused step rounds once, the
+// same way on the CPU and the GPU. A division would not: there is none.
+constexpr float kDepthSteps = 16777215.0f;
+inline float fused(float a, float b, float c) {
+#ifdef __aarch64__
+    return __builtin_fmaf(a, b, c);
+#else
+    return a * b + c;  // PC: a library call for each would be slow, and nothing else draws there
+#endif
+}
+inline float to_view(const float (&m)[4], const float* p) { return fused(m[2], p[2], fused(m[1], p[1], fused(m[0], p[0], m[3]))); }
+
 // Fast decoder for the dominant battle-draw vertex format: indexed I16
 // position / normal / texcoord arrays, one lit channel (diffuse function != 0),
 // a constant second channel, and five fixed-matrix texgens (tc0, tc1, position
@@ -1126,7 +1194,7 @@ void decode_vertices_i16_fast(const VertexFormat& f, const DecodeLayout& L, cons
                               const float (*tgm[5])[4], const bool tgi[5], size_t ntex, const float c1[4],
                               std::vector<GxVertex>& __restrict out, uint64_t repeats = 0) {
     const float (&proj)[4][4] = ds.proj;
-    const float zr = ds.zr, zf = ds.zf;
+    const float zr = ds.zr / kDepthSteps, zf = ds.zf / kDepthSteps;
     const Chan& ch = ds.chans[0];
     const size_t nl = ch.n_lights;
     float amb[3], mat0[3];
@@ -1223,16 +1291,14 @@ void decode_vertices_i16_fast(const VertexFormat& f, const DecodeLayout& L, cons
             view[1] = p[1];
             view[2] = p[2];
         } else {
-            for (int r = 0; r < 3; r++) view[r] = pm[r][0] * p[0] + pm[r][1] * p[1] + pm[r][2] * p[2] + pm[r][3];
+            for (int r = 0; r < 3; r++) view[r] = to_view(pm[r], p);
         }
         float clip[4];
-        clip[0] = proj[0][0] * view[0] + 0.0f + proj[0][2] * view[2] + 0.0f;
-        clip[1] = proj[1][1] * view[1] + 0.0f + proj[1][2] * view[2] + 0.0f;
-        clip[2] = proj[2][2] * view[2] + 0.0f + proj[2][3];
+        clip[0] = fused(proj[0][2], view[2], proj[0][0] * view[0]);
+        clip[1] = fused(proj[1][2], view[2], proj[1][1] * view[1]);
+        clip[2] = fused(proj[2][2], view[2], proj[2][3]);
         clip[3] = -view[2] + 0.0f;
         const float w = clip[3];
-        const float ndc_z = w != 0.0f ? clip[2] / w : 0.0f;
-        const float depth = (ndc_z * zr + zf) / 16777215.0f;
         float n_view[3];
         if (nm_ident) {
             n_view[0] = nrm[0];
@@ -1255,7 +1321,7 @@ void decode_vertices_i16_fast(const VertexFormat& f, const DecodeLayout& L, cons
         GxVertex& vert = out[v];
         vert.pos[0] = clip[0];
         vert.pos[1] = clip[1];
-        vert.pos[2] = depth * w;
+        vert.pos[2] = fused(clip[2], zr, w * zf);
         vert.pos[3] = w;
         for (int k = 0; k < 3; k++) vert.col[0][k] = std::clamp(lit[k], 0.0f, 1.0f) * mat0[k];
         vert.col[0][3] = alpha0;
@@ -1329,7 +1395,7 @@ void decode_vertices_i16_skin_fast(const VertexFormat& f, const DecodeLayout& L,
                                    size_t size, const float (*tgm[2])[4], const bool tgi[2], size_t nuv,
                                    const float c1[4], std::vector<GxVertex>& __restrict out, uint64_t repeats = 0) {
     const float (&proj)[4][4] = ds.proj;
-    const float zr = ds.zr, zf = ds.zf;
+    const float zr = ds.zr / kDepthSteps, zf = ds.zf / kDepthSteps;
     const Chan& ch = ds.chans[0];
     const size_t nl = ch.n_lights;
     float amb[3], mat0[3];
@@ -1428,16 +1494,14 @@ void decode_vertices_i16_skin_fast(const VertexFormat& f, const DecodeLayout& L,
             view[1] = p[1];
             view[2] = p[2];
         } else {
-            for (int r = 0; r < 3; r++) view[r] = pm[r][0] * p[0] + pm[r][1] * p[1] + pm[r][2] * p[2] + pm[r][3];
+            for (int r = 0; r < 3; r++) view[r] = to_view(pm[r], p);
         }
         float clip[4];
-        clip[0] = proj[0][0] * view[0] + 0.0f + proj[0][2] * view[2] + 0.0f;
-        clip[1] = proj[1][1] * view[1] + 0.0f + proj[1][2] * view[2] + 0.0f;
-        clip[2] = proj[2][2] * view[2] + 0.0f + proj[2][3];
+        clip[0] = fused(proj[0][2], view[2], proj[0][0] * view[0]);
+        clip[1] = fused(proj[1][2], view[2], proj[1][1] * view[1]);
+        clip[2] = fused(proj[2][2], view[2], proj[2][3]);
         clip[3] = -view[2] + 0.0f;
         const float w = clip[3];
-        const float ndc_z = w != 0.0f ? clip[2] / w : 0.0f;
-        const float depth = (ndc_z * zr + zf) / 16777215.0f;
         float n_view[3];
         if (nm_ident) {
             n_view[0] = nrm[0];
@@ -1460,7 +1524,7 @@ void decode_vertices_i16_skin_fast(const VertexFormat& f, const DecodeLayout& L,
         GxVertex& vert = out[v];
         vert.pos[0] = clip[0];
         vert.pos[1] = clip[1];
-        vert.pos[2] = depth * w;
+        vert.pos[2] = fused(clip[2], zr, w * zf);
         vert.pos[3] = w;
         for (int k = 0; k < 3; k++) vert.col[0][k] = std::clamp(lit[k], 0.0f, 1.0f) * mat0[k];
         vert.col[0][3] = alpha0;
@@ -1526,13 +1590,15 @@ constexpr MapFormat mapFormats[] = {{},
 
 // What map.vert can read: 16-bit indices to s16 positions, s8 or s16 normals,
 // RGBA8 colours and up to two sets of s16 texture coordinates; or float positions
-// with s8 normals, one matrix and up to one set of coordinates; or float positions
-// without normals and up to two sets (most of a level in this game).
+// with normals, one matrix and up to one set of coordinates; or float positions
+// without normals and up to two sets (most of a level in this game); or, in twice the
+// room, float positions with or without normals and up to four sets (its walls with several layers).
 struct MapShape {
     bool ok = false, indexed = false, color = false, wide = false;  // wide: s16 normals
     bool real = false;  // float positions
     bool bare = false;  // no normals
     bool skip = false;  // bare, but the vertices do have a normal that nothing uses
+    bool twice = false;  // float positions and more than fits into 24 bytes: 48, see pack_twice()
     uint8_t uvs = 0;
 };
 
@@ -1544,10 +1610,12 @@ constexpr MapShape map_shape(const VertexFormat& f, bool without_normals = false
     s.skip = without_normals && f.normal == Form::Index16 && !f.normal_nbt && f.pos_fmt == Comp::F32 && !f.pos_mtx_idx;
     s.bare = f.normal == Form::None || s.skip;
     s.wide = !s.bare && f.normal_fmt == Comp::I16;
-    s.uvs = f.tex[1] != Form::None ? 2 : f.tex[0] != Form::None ? 1 : 0;
+    for (int i = 0; i < 4; i++)
+        if (f.tex[i] != Form::None) s.uvs = uint8_t(i + 1);
     if (f.pos != Form::Index16 || !f.pos_xyz || (f.pos_fmt != Comp::I16 && f.pos_fmt != Comp::F32)) return s;
     s.real = f.pos_fmt == Comp::F32;
-    if (s.real && (s.indexed || (s.uvs > 1 && !s.bare))) return s;  // no room in the packet
+    s.twice = s.real && (s.uvs > 2 || (s.uvs > 1 && !s.bare));
+    if (s.real ? s.indexed : s.uvs > 2) return s;  // no room in the packet
     if (s.bare ? !s.real : f.normal != Form::Index16 || f.normal_nbt || (!s.wide && f.normal_fmt != Comp::I8)) return s;
     // Byte 9 of a vertex selects the matrix; wide normals need it themselves.
     if (s.wide && s.indexed) return s;
@@ -1557,7 +1625,7 @@ constexpr MapShape map_shape(const VertexFormat& f, bool without_normals = false
         return s;
     if (f.color[1] != Form::None) return s;
     for (int i = 0; i < 8; i++)
-        if (f.tex_mtx_idx[i] || (i >= 2 && f.tex[i] != Form::None)) return s;
+        if (f.tex_mtx_idx[i] || (i >= 4 && f.tex[i] != Form::None)) return s;
     for (int i = 0; i < s.uvs; i++)
         if (f.tex[i] != Form::Index16 || !f.tex_st[i] || f.tex_fmt[i] != Comp::I16) return s;
     s.ok = true;
@@ -1590,7 +1658,7 @@ void decode_vertices(unsigned& path, const VertexFormat& __restrict dynamic_f, c
     }
     if (__builtin_expect(!ds.valid || ds.xf_version != xf.version, 0)) update_decode_setup(xf, ds);
     const float (&proj)[4][4] = ds.proj;
-    const float zr = ds.zr, zf = ds.zf;
+    const float zr = ds.zr / kDepthSteps, zf = ds.zf / kDepthSteps;
     const size_t num_chan = ds.num_chan;
     const size_t num_tex = ds.num_tex;
     if (nuv > 8) nuv = 8;
@@ -1886,23 +1954,21 @@ void decode_vertices(unsigned& path, const VertexFormat& __restrict dynamic_f, c
             view[1] = p[1];
             view[2] = p[2];
         } else {
-            for (int r = 0; r < 3; r++) view[r] = pm[r][0] * p[0] + pm[r][1] * p[1] + pm[r][2] * p[2] + pm[r][3];
+            for (int r = 0; r < 3; r++) view[r] = to_view(pm[r], p);
         }
         float clip[4];
         if (ds.perspective) {
-            clip[0] = proj[0][0] * view[0] + 0.0f + proj[0][2] * view[2] + 0.0f;
-            clip[1] = proj[1][1] * view[1] + 0.0f + proj[1][2] * view[2] + 0.0f;
-            clip[2] = proj[2][2] * view[2] + 0.0f + proj[2][3];
+            clip[0] = fused(proj[0][2], view[2], proj[0][0] * view[0]);
+            clip[1] = fused(proj[1][2], view[2], proj[1][1] * view[1]);
+            clip[2] = fused(proj[2][2], view[2], proj[2][3]);
             clip[3] = -view[2] + 0.0f;
         } else {
-            clip[0] = proj[0][0] * view[0] + 0.0f + proj[0][3];
-            clip[1] = proj[1][1] * view[1] + 0.0f + proj[1][3];
-            clip[2] = proj[2][2] * view[2] + 0.0f + proj[2][3];
+            clip[0] = fused(proj[0][0], view[0], proj[0][3]);
+            clip[1] = fused(proj[1][1], view[1], proj[1][3]);
+            clip[2] = fused(proj[2][2], view[2], proj[2][3]);
             clip[3] = proj[3][3] + 0.0f;
         }
         const float w = clip[3];
-        const float ndc_z = w != 0.0f ? clip[2] / w : 0.0f;
-        const float depth = (ndc_z * zr + zf) / 16777215.0f;
         float n_view[3] = {0, 0, 0};
         if (lighting && plan.light_vec) {
             bool nm_ident = nm_fixed_ident;
@@ -1924,7 +1990,7 @@ void decode_vertices(unsigned& path, const VertexFormat& __restrict dynamic_f, c
         GxVertex& vert = out[v];
         vert.pos[0] = clip[0];
         vert.pos[1] = clip[1];
-        vert.pos[2] = depth * w;
+        vert.pos[2] = fused(clip[2], zr, w * zf);
         vert.pos[3] = w;
         for (int c = 0; c < 2; c++) {
             if (chan_const_out[c]) {
@@ -2115,10 +2181,205 @@ struct Gx::Impl {
     Cp cp;
     Xf xf;
     Bp bp;
+    // The game calls a list of some 30 register writes before every piece of a model: 1,400 in a picture, 300 KB. They
+    // are part of the level, and it goes back and forth between a few hundred of them. What such a list changes depends
+    // only on the registers before it, so that is remembered for the last few of those: mostly a handful of writes.
+    struct MaterialLists {
+        static constexpr size_t kMost = 1024, kPlaces = 4096, kBefore = 4, kChanges = 30;
+        struct Change {
+            uint32_t where, value;  // where: BP register, 0x300 + CP register, or XF address
+        };
+        struct alignas(64) Step {
+            uint64_t after[4] = {};  // the keys of BP, CP and XF (two)
+            uint32_t count = 0;
+            Change changes[kChanges];
+        };
+        struct alignas(64) Place {
+            uint32_t addr = 0, size = 0;
+            uint64_t blocks = 0, pages = 0;  // memory stamps: the list is what it was
+            uint64_t before[kBefore] = {};   // the keys that `steps` start from; 0: free
+            std::unique_ptr<Step[]> steps;
+            uint32_t due = 0;   // when to compare it all the same
+            uint32_t next = 0;  // the place of the list after this one, last time
+            uint32_t seen[kBefore] = {};
+            bool plain = false, restless = false;
+            std::vector<uint8_t> bytes;
+        };
+        uint32_t last = 0;
+        // Like Meshes::follow(): the lists of a picture come in the order of the one before.
+        void follow(uint32_t at) {
+            if (places[last].next != at) places[last].next = at;
+            last = at;
+            const Place& one = places[places[at].next];
+            if (const char* const steps = reinterpret_cast<const char*>(one.steps.get()))
+                for (size_t i = 0; i < 2; i++) __builtin_prefetch(steps + 64 * i);
+            const char* const two = reinterpret_cast<const char*>(&places[one.next]);
+            __builtin_prefetch(two);
+            __builtin_prefetch(two + 64);
+        }
+        std::vector<Place> places = std::vector<Place>(kPlaces);
+        static constexpr size_t kWays = 4;
+        struct Tag {
+            uint32_t addr = 0, seen = 0;
+        };
+        std::vector<Tag> tags = std::vector<Tag>(kPlaces);  // of the places, so that a search reads only the right one
+        uint64_t known = 0, run = 0, silent = 0;
+
+        static bool plain(const uint8_t* d, size_t size) {
+            for (size_t at = 0; at < size;) {
+                const uint8_t op = d[at];
+                if (op == 0) {
+                    at++;
+                } else if (op == 0x61) {
+                    // 0x44 to 0x7F do something when written. 0xFE masks the write after it. It has to be in this list.
+                    if (size - at < 5 || (d[at + 1] >= 0x44 && d[at + 1] < 0x80)) return false;
+                    if (d[at + 1] == 0xFE && (size - at < 10 || d[at + 5] != 0x61 || d[at + 6] == 0xFE)) return false;
+                    at += 5;
+                } else if (op == 0x08) {
+                    if (size - at < 6 || !Cp::of_material(d[at + 1])) return false;
+                    at += 6;
+                } else if (op == 0x10) {
+                    if (size - at < 5) return false;
+                    const uint32_t h = be32(d + at + 1);
+                    const size_t count = ((h >> 16) & 15) + 1, first = h & 0xFFFF;
+                    if (size - at < 5 + 4 * count) return false;
+                    for (size_t i = 0; i < count; i++)
+                        if (!Xf::of_material(first + i) || first + i >= 0x1060) return false;
+                    at += 5 + 4 * count;
+                } else {
+                    return false;
+                }
+            }
+            return true;
+        }
+        // The place of this list, with its bytes looked at. Null: not one of these.
+        Place* find(size_t addr, size_t size, const uint8_t* list, uint32_t frame) {
+            size_t at = ((uint32_t(addr >> 5) * 2654435761u) >> 22) * kWays, oldest = at;
+            const size_t end = at + kWays;
+            for (; at < end && tags[at].addr != addr; at++)
+                if (frame - tags[at].seen > frame - tags[oldest].seen) oldest = at;
+            if (at == end) at = oldest;
+            tags[at] = {uint32_t(addr), frame};
+            follow(uint32_t(at));
+            Place& p = places[at];
+            const bool same = p.addr == addr && p.size == size;
+            if (same && !p.restless && int32_t(frame - p.due) < 0) {
+                const uint64_t blocks = fepor::memory_stamp_blocks(uint32_t(addr), uint32_t(size));
+                if (blocks == p.blocks) return p.plain ? &p : nullptr;
+                if (fepor::memory_stamp(uint32_t(addr), uint32_t(size)) == p.pages) {
+                    p.blocks = blocks;
+                    return p.plain ? &p : nullptr;
+                }
+            }
+            // The stamps first, then the bytes.
+            const uint64_t blocks = fepor::memory_stamp_blocks(uint32_t(addr), uint32_t(size));
+            const uint64_t pages = fepor::memory_stamp(uint32_t(addr), uint32_t(size));
+            if (!same || std::memcmp(p.bytes.data(), list, size)) {
+                if (same && pages == p.pages) {
+                    p.restless = true;
+                    if (silent++ < 8) log_printf("material-v1: the list at %08zx changed without a word\n", addr);
+                } else if (!same) {
+                    p.restless = false;
+                }
+                p.addr = uint32_t(addr), p.size = uint32_t(size);
+                p.bytes.assign(list, list + size);
+                p.plain = plain(p.bytes.data(), size);
+                if (p.plain && !p.steps) p.steps = std::make_unique<Step[]>(kBefore);
+                for (uint64_t& before : p.before) before = 0;
+            }
+            p.blocks = blocks, p.pages = pages;
+            p.due = frame + 32 + uint32_t((uint32_t(addr >> 5) * 2654435761u) >> 27);  // spread over the pictures
+            return p.plain ? &p : nullptr;
+        }
+    } materials;
+
+    // Run a material list. False when it holds something else than register writes.
+    bool run_material(size_t addr, size_t size, const uint8_t* ram_list, uint32_t frame) {
+        if (bp.mask != 0xFFFFFFu) return false;
+        MaterialLists::Place* const p = materials.find(addr, size, ram_list, frame);
+        if (!p) return false;
+        const uint64_t before = (bp.state_key + cp.material_key + xf.material_key) | 1;
+        size_t free = 0;
+        for (size_t i = 0; i < MaterialLists::kBefore; i++) {
+            if (p->before[i] == before) {
+                const MaterialLists::Step& step = p->steps[i];
+                p->seen[i] = frame;
+                ++materials.known;
+                if (!step.count) return true;
+                for (uint32_t k = 0; k < step.count; k++) {
+                    const auto [where, value] = step.changes[k];
+                    if (where < 0x100) bp.set(where, value);
+                    else if (where < 0x1000) cp.set(uint8_t(where), value);
+                    else xf.regs[where - 0x1000] = value, xf.version++;
+                }
+                bp.state_key = step.after[0], cp.material_key = step.after[1];
+                xf.material_key = step.after[2], xf.state_key += step.after[3];
+                state_dirty = true;
+                return true;
+            }
+            if (p->before[free] && (!p->before[i] || frame - p->seen[i] > frame - p->seen[free])) free = i;
+        }
+        ++materials.run;
+        MaterialLists::Step& step = p->steps[free];
+        p->before[free] = 0;
+        step.count = 0;
+        bool fits = true;
+        const auto note = [&](uint32_t where, uint32_t value) {
+            if (step.count == MaterialLists::kChanges) fits = false;
+            else step.changes[step.count++] = {where, value};
+        };
+        const uint64_t projection = xf.state_key;
+        const uint8_t* const d = p->bytes.data();
+        for (size_t at = 0; at < size;) {
+            const uint8_t op = d[at];
+            if (op == 0) {
+                at++;
+            } else if (op == 0x61) {
+                const uint32_t word = be32(d + at + 1), reg = word >> 24;
+                uint32_t v = word & 0x00FFFFFFu;
+                at += 5;
+                if (reg == 0xFE) {
+                    bp.mask = v;
+                    continue;
+                }
+                v = (bp.regs[reg] & ~bp.mask) | (v & bp.mask);
+                bp.mask = 0xFFFFFFu;
+                // Colours and constants share their registers, and the keys do not say which one was last.
+                if (bp.regs[reg] == v && !(reg >= kTevReg && reg < kTevReg + 8)) continue;
+                bp.write(reg, v);
+                state_dirty = true;
+                note(reg, v);
+            } else if (op == 0x08) {
+                const uint32_t v = be32(d + at + 2);
+                if (!cp.has(d[at + 1], v)) cp.load(d[at + 1], v), note(0x300 + d[at + 1], v);
+                at += 6;
+            } else {
+                const uint32_t h = be32(d + at + 1);
+                const size_t count = ((h >> 16) & 15) + 1, first = h & 0xFFFF;
+                for (size_t i = 0; i < count; i++) {
+                    const uint32_t v = be32(d + at + 5 + 4 * i);
+                    if (xf.regs[first + i - 0x1000] == v) continue;
+                    xf.write(first + i, v);
+                    state_dirty = true;
+                    note(uint32_t(first + i), v);
+                }
+                at += 5 + 4 * count;
+            }
+        }
+        if (fits) {
+            p->before[free] = before;
+            p->seen[free] = frame;
+            step.after[0] = bp.state_key, step.after[1] = cp.material_key, step.after[2] = xf.material_key;
+            step.after[3] = xf.state_key - projection;
+        }
+        return true;
+    }
     GxTluts tluts;
     std::vector<uint8_t> buf;
     std::vector<GxVertex> verts;  // reused vertex buffer (keeps its capacity)
     GxDrawCall draw;              // reused draw call (state + vertex buffer)
+    std::vector<GxDrawCall> hair;  // the ends of hair that wait, see hand_over()
+    size_t hair_count = 0;
     // Worker-owned rings. An event in flight keeps its own reference.
     // The queue usually holds a few dozen draws, and walking all the slots (24 MB of
     // vertices) would make every draw a write to cold memory. Start over as soon as the
@@ -2149,16 +2410,16 @@ struct Gx::Impl {
     // Matrices map.vert has room for: for indexed transforms, tex[1..4] can hold two extra
     // pairs of position and normal matrices, less with more texgens.
     unsigned max_matrices() const {
-        const unsigned gens = draw.state.nuv;
+        const unsigned gens = draw.state->nuv;
         return gens <= 1 ? 3 : gens <= 3 ? 2 : 1;
     }
 
     // Whether map.vert can draw this with the current state, apart from the vertices.
     bool fits(const MapShape& shape, const DrawPlan& plan) const {
-        const unsigned gens = draw.state.nuv;
-        if ((!dec.perspective && draw.state.wide2d) || dec.num_tex < gens || gens > 6 || (shape.bare && plan.need_normal)) return false;
+        const unsigned gens = draw.state->nuv;
+        if ((!dec.perspective && draw.state->wide2d) || dec.num_tex < gens || gens > 6 || (shape.bare && plan.need_normal)) return false;
         // A one-stage draw can pick any of the first three coordinate sets.
-        if (gens > 3 && draw.state.num_tev_stages < 2) return false;
+        if (gens > 3 && draw.state->num_tev_stages < 2) return false;
         if (dec.num_chan > 1 && !plan.ch_const[1]) return false;
         for (unsigned i = 0; i < gens; ++i) {
             const unsigned row = plan.tg[i].row;
@@ -2172,11 +2433,11 @@ struct Gx::Impl {
     // What pack() found out about the vertices.
     struct Packed {
         unsigned ids[3] = {}, used = 0;  // the matrices they choose, in the order of the pairs
-        // Where each array was read. The arrays: positions, normals, colours, coordinates 0 and 1.
+        // Where each array was read. The arrays in their order; those a draw does not have are left out.
         struct Range {
             uint32_t at = 0, size = 0;
             bool operator==(const Range&) const = default;
-        } read[5];
+        } read[7];
     };
 
     // Three 16-bit components (1 = 16384) in 11, 11 and 10 bits: the float positions leave no more room.
@@ -2275,8 +2536,53 @@ struct Gx::Impl {
         return true;
     }
 
+    // Two packets for each vertex. Bytes 0-11 position, 12-15 colour, 16-31 four sets of coordinates, 32-35 the normal
+    // (three signed bytes, or pack_normal()). These draws are small and nearly all of them stay as they are.
+    bool pack_twice(const MapShape& shape, const uint8_t* ram, const uint8_t* indices, size_t count, uint8_t (*to)[24],
+                    Packed& found) const {
+        const bool normals = !shape.bare, passed = normals || shape.skip;  // skip: there, but not for us
+        const unsigned kColor = normals ? 2 : 1, kUv = kColor + shape.color, arrays = kUv + shape.uvs;
+        uint64_t abase[7], astride[7];
+        uint32_t least[7], most[7];
+        for (unsigned k = 0; k < arrays; ++k) {
+            const unsigned array = k < kColor ? k : k < kUv ? 2 : 4 + k - kUv;
+            abase[k] = cp.array_base[array];
+            astride[k] = cp.array_stride[array];
+            least[k] = 0xFFFF;
+            most[k] = 0;
+        }
+        const size_t size = 2 * (arrays + (passed && !normals));
+        for (size_t i = 0; i < count; ++i, indices += size) {
+            const uint8_t* at[7];
+            for (unsigned k = 0; k < arrays; ++k) {
+                const uint32_t index = load_be16(indices + 2 * (k + (shape.skip && k ? 1 : 0)));
+                least[k] = std::min(least[k], index);
+                most[k] = std::max(most[k], index);
+                const uint64_t a = abase[k] + index * astride[k];
+                if (a + 12 > kRamLimit) return false;
+                at[k] = ram + a;
+            }
+            uint8_t out[48] = {};
+            std::memcpy(out, at[0], 12);
+            if (shape.color) std::memcpy(out + 12, at[kColor], 4);
+            for (unsigned k = 0; k < shape.uvs; ++k) std::memcpy(out + 16 + 4 * k, at[kUv + k], 4);
+            if (normals && shape.wide) {
+                const uint32_t n = __builtin_bswap32(pack_normal(at[1]));
+                std::memcpy(out + 32, &n, 4);
+            } else if (normals) {
+                std::memcpy(out + 32, at[1], 3);
+            }
+            std::memcpy(to[2 * i], out, sizeof out);
+        }
+        found.used = 0;
+        for (unsigned k = 0; k < arrays; ++k)
+            found.read[k] = {uint32_t(abase[k] + least[k] * astride[k]), uint32_t((most[k] - least[k]) * astride[k] + 12)};
+        return true;
+    }
+
     bool pack(const MapShape& shape, const uint8_t* ram, const uint8_t* indices, size_t count, uint8_t (*to)[24],
               Packed& found) const {
+        if (shape.twice) return pack_twice(shape, ram, indices, count, to, found);
         if (shape.bare) {
             const auto bare = [&]<bool color, bool skip>() {
                 if (shape.uvs == 2) return pack<false, color, false, 2, true, true, skip>(ram, indices, count, to, found);
@@ -2317,20 +2623,28 @@ struct Gx::Impl {
         struct Key {
             uint32_t at = 0xFFFFFFFFu, avail = 0, start = 0;  // the command, the rest of its list, its first bytes
             uint32_t lo = 0, hi = 0, a = 0, b = 0, c = 0, most = 0;
-            uint32_t base[5] = {}, stride[5] = {};
+            uint32_t base[7] = {}, stride[7] = {};
             bool operator==(const Key&) const = default;
         } key;
         std::shared_ptr<MapMesh> mesh;  // null: seen, but not kept (yet)
         uint64_t blocks = 0, pages = 0;       // stamps of the list and the arrays
-        Packed::Range list, read[5];
+        Packed::Range list, read[7];
         unsigned ids[3] = {}, used = 0;
         uint32_t groups = 0, original = 0, consumed = 0;  // see DrawBatch
         uint32_t seen = 0, due = 0;                       // frames
+        uint32_t next = 0;                                // the entry of the draw after this one, last time
         bool ranges = false;                              // `list` and `read` are valid
         // Seen changing without a word: this game animates vertex colours and leaves it to the cache
         // to write them back some time. Such a model is packed for every picture.
         bool restless = false;
 
+        // Whether nothing was written since memory_writes() was `then`.
+        bool older(uint32_t then) const {
+            bool all = fepor::memory_older(list.at, list.size, then);
+            for (const auto& r : read)
+                if (r.size) all = all && fepor::memory_older(r.at, r.size, then);
+            return all;
+        }
         uint64_t stamp(uint64_t (*of)(uint32_t, uint32_t)) const {
             uint64_t sum = of(list.at, list.size);
             for (const auto& r : read)
@@ -2341,16 +2655,52 @@ struct Gx::Impl {
     struct Meshes {
         static constexpr size_t kEntries = 16384, kProbes = 4, kMostBytes = 24u << 20;
         std::vector<MeshEntry> entries = std::vector<MeshEntry>(kEntries);
+        // Part of the hash of each entry's key, and when it was seen: a search reads no entry but the right one.
+        struct Tag {
+            uint32_t hash = 0, seen = 0;
+        };
+        std::vector<Tag> tags = std::vector<Tag>(kEntries);
         size_t bytes = 0;
         uint32_t frame = 0;
         const bool checkAll = std::getenv("FEPOR_CHECK_MEMORY") != nullptr;
         uint64_t hits = 0, kept = 0, packed = 0, looked = 0, silent = 0;
 
+        // Characters are put together anew for every picture, somewhere else each time. Their meshes serve the passes
+        // of one picture; a mesh that the next picture does not draw is not kept.
+        std::vector<uint32_t> made, before;           // entries that got a mesh in this picture and in the last one
+        static constexpr size_t kStep = 64;           // packets
+        std::deque<std::shared_ptr<MapMesh>> spare[2 * MapMesh::limit / kStep + 1];  // their memory by size, the oldest first
+        std::shared_ptr<MapMesh> take(size_t packets) {
+            const size_t steps = (packets + kStep - 1) / kStep;
+            auto& of = spare[steps];
+            if (!of.empty() && of.front().use_count() == 1) {
+                std::atomic_thread_fence(std::memory_order_acquire);  // the renderer's last reads are done
+                auto mesh = std::move(of.front());
+                of.pop_front();
+                mesh->id = 0;
+                return mesh;
+            }
+            return std::make_shared<MapMesh>(steps * kStep);
+        }
+        void forget_unused() {
+            for (const uint32_t at : before) {
+                MeshEntry& e = entries[at];
+                if (!e.mesh || e.seen == frame) continue;
+                auto mesh = e.mesh;
+                drop(e);
+                auto& of = spare[mesh->room / kStep];
+                if (of.size() < 256) of.push_back(std::move(mesh));
+            }
+            before.swap(made);
+            made.clear();
+        }
         void clear() {
             for (auto& e : entries) e = MeshEntry{};
+            for (auto& t : tags) t = Tag{};
             bytes = 0;
         }
         void next_frame() {
+            forget_unused();
             if (bytes > kMostBytes) clear();
             if (++frame % 120 || !(hits + packed)) return;
             log_printf("mesh-v1: %llu draws known, %llu packed, %llu new, %llu looked at again, "
@@ -2360,7 +2710,7 @@ struct Gx::Impl {
             hits = packed = kept = looked = 0;
         }
         void drop(MeshEntry& e) {
-            if (e.mesh) bytes -= e.mesh->count * 24;
+            if (e.mesh) bytes -= size_t(e.mesh->room) * 24;
             e.mesh.reset();
         }
         // The entry of a draw, a new one if there is none.
@@ -2380,20 +2730,45 @@ struct Gx::Impl {
             for (unsigned i = 0; i < fc.shape.uvs; ++i) array(3 + i, 4 + i);
             uint64_t h = (uint64_t(at) << 32 | key.base[0]) * 0x9E3779B97F4A7C15ull;
             h = (h ^ h >> 32 ^ most) * 0x9E3779B97F4A7C15ull;
-            MeshEntry* worst = nullptr;
-            for (size_t i = 0; i < kProbes; ++i) {
-                MeshEntry& e = entries[((h >> 40) + i) % kEntries];
-                if (e.key == key) {
-                    e.seen = frame;
+            const uint32_t hash = uint32_t(h) | 1;
+            const size_t first = (h >> 40) % (kEntries / kProbes) * kProbes;
+            size_t oldest = first;
+            for (size_t i = first; i < first + kProbes; ++i) {
+                if (tags[i].hash == hash && entries[i].key == key) {
+                    MeshEntry& e = entries[i];
+                    e.seen = tags[i].seen = frame;
+                    follow(e);
                     return &e;
                 }
-                if (!worst || frame - e.seen > frame - worst->seen) worst = &e;
+                if (frame - tags[i].seen > frame - tags[oldest].seen) oldest = i;
             }
+            tags[oldest] = {hash, frame};
+            MeshEntry* const worst = &entries[oldest];
             drop(*worst);
             *worst = MeshEntry{};
             worst->key = key;
             worst->seen = frame;
+            follow(*worst);
             return worst;
+        }
+        // A picture draws nearly the same models in the same order as the one before. Their entries, lists and
+        // meshes are all over the memory: ask for those of the next two draws while this one is worked on.
+        MeshEntry* last = nullptr;
+        const uint8_t* ram = nullptr;
+        void follow(MeshEntry& e) {
+            const uint32_t at = uint32_t(&e - entries.data());
+            if (last && last->next != at) last->next = at;
+            last = &e;
+            const MeshEntry& one = entries[e.next];  // asked for during the draw before
+            if (one.key.at < kRamLimit - 256 && ram) {
+                const uint8_t* const list = ram + one.key.at;
+                __builtin_prefetch(list - (one.key.at >= 64 ? 64 : 0));
+                __builtin_prefetch(list);
+                __builtin_prefetch(ram + std::min<size_t>(one.key.at + one.consumed, kRamLimit - 1));
+            }
+            __builtin_prefetch(one.mesh.get());
+            const uint8_t* const two = reinterpret_cast<const uint8_t*>(&entries[one.next]);
+            for (size_t i = 0; i < sizeof(MeshEntry); i += 64) __builtin_prefetch(two + i);
         }
         bool unchanged(MeshEntry& e) {
             if (!e.mesh || e.restless) return false;
@@ -2414,6 +2789,8 @@ struct Gx::Impl {
         // The stamps first, then the bytes: what is written meanwhile counts as a change later.
         uint64_t blocks = 0, pages = 0;
         const bool keep = known && known->ranges;
+        const uint32_t written = fepor::memory_writes();
+        const size_t packets = fc.shape.twice ? 2 * count : count;
         std::shared_ptr<MapMesh> mesh;
         if (keep) {
             blocks = known->stamp(fepor::memory_stamp_blocks);
@@ -2424,19 +2801,36 @@ struct Gx::Impl {
                 mesh = known->mesh;
                 mesh->id = 0;
             } else {
-                mesh = std::make_shared<MapMesh>(count);
+                mesh = meshes.take(packets);
             }
             meshes.drop(*known);
+        } else if (known && !known->restless) {
+            mesh = meshes.take(packets);
+        } else if (fc.shape.twice) {
+            mesh = std::make_shared<MapMesh>(packets);
         } else {
             mesh = meshRing.take([] { return std::make_shared<MapMesh>(MapMesh::limit); });
         }
         Packed found;
         if (!pack(fc.shape, ram, indices, count, mesh->bytes.get(), found)) return false;
         mesh->count = uint32_t(count);
+        mesh->twice = fc.shape.twice;
         ++meshes.packed;
         if (known) {
             const typename Packed::Range list{known->key.at, uint32_t(consumed)};
-            if (keep && list == known->list && std::equal(found.read, found.read + 5, known->read)) {
+            bool sure = keep && list == known->list && std::equal(found.read, found.read + 7, known->read);
+            if (!sure) {
+                known->list = list;
+                std::copy(found.read, found.read + 7, known->read);
+                known->ranges = true;
+                if (!keep && !known->restless) {
+                    // The first time. The stamps are from after the packing: good if nothing was written since it began.
+                    blocks = known->stamp(fepor::memory_stamp_blocks);
+                    pages = known->stamp(fepor::memory_stamp);
+                    sure = known->older(written);
+                }
+            }
+            if (sure) {
                 static uint64_t next = 0;
                 mesh->id = ++next;
                 known->mesh = mesh;
@@ -2448,12 +2842,9 @@ struct Gx::Impl {
                 known->original = uint32_t(original);
                 known->consumed = uint32_t(consumed);
                 meshes.look_later(*known);
-                meshes.bytes += count * 24;
+                meshes.bytes += size_t(mesh->room) * 24;
+                meshes.made.push_back(uint32_t(known - meshes.entries.data()));
                 ++meshes.kept;
-            } else {
-                known->list = list;
-                std::copy(found.read, found.read + 5, known->read);
-                known->ranges = true;
             }
         }
         set_up(fc, found.ids, found.used);
@@ -2474,7 +2865,7 @@ struct Gx::Impl {
     void set_up(const FmtEntry& fc, const unsigned (&matrices)[3], unsigned used) {
         const MapShape& shape = fc.shape;
         const DrawPlan& plan = fc.plan;
-        const unsigned gens = draw.state.nuv;
+        const unsigned gens = draw.state->nuv;
         unsigned ids[3] = {unsigned(cp.mat_idx_a & 63), 0, 0};
         if (shape.indexed) std::copy(matrices, matrices + 3, ids);
         else used = 1;
@@ -2504,8 +2895,8 @@ struct Gx::Impl {
         // Negative UV scale selects signed 16-bit normals in map.vert.
         u.nm[2][3] = (shape.wide ? -1.f : 1.f) * comp_scale(fc.f.tex_shift[0]);
         std::memcpy(u.proj, dec.proj, sizeof u.proj);
-        u.depth[0] = dec.zr;
-        u.depth[1] = dec.zf;
+        u.depth[0] = dec.zr / kDepthSteps;
+        u.depth[1] = dec.zf / kDepthSteps;
         u.depth[2] = plan.need_normal ? 1.f : 0.f;
         const auto& ch = dec.chans[0];
         const bool active = dec.num_chan != 0;
@@ -2524,6 +2915,10 @@ struct Gx::Impl {
             std::memcpy(u.lp[i], ch.lights_pos[i], 12);
             std::memcpy(u.lc[i], ch.lights_col[i], 12);
         }
+        // The lights have no alpha: the scales of the third and fourth coordinates, and whether there are any.
+        u.lc[0][3] = shape.twice ? comp_scale(fc.f.tex_shift[2]) : 0.f;
+        u.lc[1][3] = shape.twice ? comp_scale(fc.f.tex_shift[3]) : 0.f;
+        u.lc[2][3] = shape.twice ? 1.f : 0.f;
         if (active && ch.lit && ch.attenuated) {
             // Falloff terms of at most two lights use the slots of lights 4-7.
             u.flags[3] = ch.diffuse_func ? 4.f : 3.f;
@@ -2548,11 +2943,81 @@ struct Gx::Impl {
         draw.setup = next;
     }
 
-    FmtEntry fmt_cache[8];      // VAT format cache, keyed by the CP registers it reads
+    FmtEntry fmt_cache[64];     // vertex formats, by the CP registers they come from
     DecodeSetup dec;            // XF-derived vertex decode constants (cached until XF changes)
     bool state_dirty = true;    // BP/XF display state changed since the last draw
+    // One object for equal render states. The registers often differ only in what the state does not use, so there are
+    // two tables: by the registers, and by what came out.
+    struct StateStore {
+        using State = std::shared_ptr<const GxRenderState>;
+        static constexpr size_t kSets = 2048, kWays = 4;
+        struct Slot {
+            uint64_t key = 0;
+            uint32_t seen = 0;
+            State state;
+        };
+        std::vector<Slot> byRegisters = std::vector<Slot>(kSets * kWays), byContents = std::vector<Slot>(kSets * kWays);
+        uint64_t now = 0;  // of the last one given out
+        GxRenderState work{};
+        uint64_t built = 0, made = 0;
+
+        // The slot with this key, or the one unused for longest (its state is another one's, or null).
+        static Slot& look(std::vector<Slot>& table, uint64_t key, uint32_t frame) {
+            Slot* const set = &table[(key >> 20) % kSets * kWays];
+            Slot* worst = set;
+            for (size_t i = 0; i < kWays; ++i) {
+                if (set[i].state && set[i].key == key) {
+                    set[i].seen = frame;
+                    return set[i];
+                }
+                if (!worst->state) continue;
+                if (!set[i].state || frame - set[i].seen > frame - worst->seen) worst = &set[i];
+            }
+            return *worst;
+        }
+        // `build` fills `work`.
+        template <class Build>
+        const State& get(uint64_t key, uint32_t frame, uint32_t& serial, Build&& build) {
+            Slot& slot = look(byRegisters, key, frame);
+            if (slot.state && slot.key == key) return slot.state;
+            build(work);
+            ++built;
+            uint64_t sum = 0;
+            GxRenderState::each_used(work, [&](size_t from, size_t to) {
+                if (from == GxRenderState::kPlain) from += sizeof work.serial;
+                for (; from < to; from += 8) {
+                    uint64_t part = 0;
+                    std::memcpy(&part, reinterpret_cast<const char*>(&work) + from, std::min<size_t>(8, to - from));
+                    sum = (sum ^ part) * 0x9E3779B97F4A7C15ull;
+                    sum ^= sum >> 29;
+                }
+                return true;
+            });
+            Slot& same = look(byContents, sum, frame);
+            if (!same.state || same.key != sum || !same.state->same_used(work)) {
+                // Nobody else has it: write into the old one.
+                std::shared_ptr<GxRenderState> fresh;
+                if (same.state && same.state.use_count() == 1) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    fresh = std::const_pointer_cast<GxRenderState>(same.state);
+                } else {
+                    fresh = std::make_shared<GxRenderState>();
+                }
+                fresh->copy_used(work);
+                fresh->serial = ++serial;
+                ++made;
+                same.key = sum;
+                same.seen = frame;
+                same.state = std::move(fresh);
+            }
+            slot.key = key;
+            slot.seen = frame;
+            slot.state = same.state;
+            return slot.state;
+        }
+    } states;
     uint32_t tlut_serial = 0;   // bumped on every TLUT load (palette hash cache key)
-    uint32_t state_serial = 0;  // identifies the last GxRenderState built into draw.state
+    uint32_t state_serial = 0;  // of the last GxRenderState made
     bool lost = false;
     size_t zero_run = 0;
 };
@@ -2583,7 +3048,7 @@ struct BoundingBox {
         return on;
     }
     void add(const GxDrawCall& d) {
-        const GxRenderState& st = d.state;
+        const GxRenderState& st = *d.state;
         const int32_t x0 = std::max(0, st.scissor[0]), x1 = std::min(639, st.scissor[0] + st.scissor[2] - 1);
         const int32_t y0 = std::max(0, st.scissor[1]), y1 = std::min(527, st.scissor[1] + st.scissor[3] - 1);
         if (x1 < x0 || y1 < y0) return;
@@ -2622,6 +3087,40 @@ struct BoundingBox {
     }
 };
 BoundingBox g_box;  // the decoder is one thread
+
+// Gives a draw to the renderer. Hair fades out at its ends and still closes the depth there. What the game draws after
+// the skaters (the view out of a window, trees) is then missing around the head, and the sky shows as a bright fringe.
+// Hair is the only thing with this alpha test. Draw it twice: only what is more than half solid closes the depth, and
+// then the soft ends lie over it without depth. Later pictures may cover the ends, but there is no fringe.
+// A head has many such pieces in a row: their ends wait for the last one, so the renderer changes its state only twice.
+void draw_ends(Gx::Impl& s, const uint8_t* ram, GxSink& sink) {
+    for (size_t i = 0; i < s.hair_count; i++) sink.on_draw(s.hair[i], ram, s.tluts);
+    s.hair_count = 0;
+}
+
+void hand_over(Gx::Impl& s, GxDrawCall& draw, const uint8_t* ram, GxSink& sink) {
+    constexpr uint32_t kHairTest = 0x361414, kSolidTest = 0x368080, kFade = 0x4A1, kFadeBits = 0xFE1, kWriteDepth = 0x10;
+    const GxRenderState& now = *draw.state;
+    if (__builtin_expect(now.alpha_compare != kHairTest, 1) || (now.blend_mode & kFadeBits) != kFade || !(now.z_mode & kWriteDepth)) {
+        if (__builtin_expect(s.hair_count != 0, 0)) draw_ends(s, ram, sink);
+        return sink.on_draw(draw, ram, s.tluts);
+    }
+    const auto given = draw.state;
+    const auto variant = [&](uint64_t which, auto&& change) {
+        return s.states.get(state_part(0x400 + uint32_t(which), given->serial), s.meshes.frame, s.state_serial, [&](GxRenderState& to) {
+            to.copy_used(*given);
+            change(to);
+        });
+    };
+    if (s.hair_count == s.hair.size()) s.hair.emplace_back();
+    GxDrawCall& ends = s.hair[s.hair_count++];
+    ends.map = draw.map, ends.setup = draw.setup, ends.prim = draw.prim, ends.vertices = draw.vertices;
+    ends.tlut_serial = draw.tlut_serial;
+    ends.state = variant(0, [](GxRenderState& to) { to.z_mode &= ~kWriteDepth; });
+    draw.state = variant(1, [](GxRenderState& to) { to.alpha_compare = kSolidTest; });
+    sink.on_draw(draw, ram, s.tluts);
+    draw.state = given;
+}
 
 void bp_write(Gx::Impl& s, GxStats& stats, uint32_t reg, uint32_t value, const uint8_t* ram, GxSink* sink) {
     uint32_t v = value & 0x00FFFFFFu;
@@ -2678,6 +3177,7 @@ void bp_write(Gx::Impl& s, GxStats& stats, uint32_t reg, uint32_t value, const u
 #ifndef __SWITCH__
             if (g_census.on) g_census.copy(c);
 #endif
+            if (sink && s.hair_count) draw_ends(s, ram, *sink);
             if (sink) sink->on_copy(c, ram, s.tluts);
             break;
         }
@@ -2685,6 +3185,7 @@ void bp_write(Gx::Impl& s, GxStats& stats, uint32_t reg, uint32_t value, const u
         case 0x56: g_box.clear(reg, v); break;
         case kSetDrawDone:
             if (g_box.on) g_box.publish();
+            if (sink && s.hair_count) draw_ends(s, ram, *sink);
             if (sink) sink->on_finish();
             break;
         case kPeToken:
@@ -2699,7 +3200,9 @@ void bp_write(Gx::Impl& s, GxStats& stats, uint32_t reg, uint32_t value, const u
             const size_t tmem = v & 0x3FFu;
             const size_t count = (v >> 10) & 0x7FFu;
             if (src <= kRamLimit && count * 32 <= kRamLimit - src) {
-                s.tluts[tmem] = std::vector<uint8_t>(ram + src, ram + src + count * 32);
+                std::vector<uint8_t>& colours = s.tluts[tmem];
+                colours.assign(ram + src, ram + src + count * 32);
+                if (sink) sink->on_tlut(uint32_t(tmem), colours);
             }
             break;
         }
@@ -2779,22 +3282,23 @@ bool still_same(Gx::Impl& s, Gx::Impl::MeshEntry& known, const Gx::Impl::FmtEntr
     const size_t count = be16(d + 1);
     if (avail >= 3 + count * fc.size)
         batch.collect(d, avail, fc.size, prim, count, fc.shape.indexed ? s.max_matrices() : 0, DrawBatch::kMost);
-    uint8_t bytes[MapMesh::limit][24];
+    uint8_t bytes[2 * MapMesh::limit][24];
+    const size_t each = fc.shape.twice ? 48 : 24;
     Gx::Impl::Packed found;
     if (batch.vertices == known.mesh->count &&
         s.pack(fc.shape, ram, batch.groups > 1 ? batch.bytes : d + 3, batch.vertices, bytes, found) &&
-        !std::memcmp(bytes, known.mesh->bytes.get(), batch.vertices * 24) && found.used == known.used &&
+        !std::memcmp(bytes, known.mesh->bytes.get(), batch.vertices * each) && found.used == known.used &&
         std::equal(found.ids, found.ids + 3, known.ids))
         return true;
     if (meshes.silent++ < 8) {
         size_t i = 0, changed = 0;
         if (batch.vertices == known.mesh->count)
-            for (size_t k = batch.vertices * 24; k-- > 0;)
+            for (size_t k = batch.vertices * each; k-- > 0;)
                 if (bytes[k / 24][k % 24] != known.mesh->bytes[k / 24][k % 24]) i = k, ++changed;
         log_printf("mesh-v1: the model at %08x (format %x %x %x) changed without a word: %zu of %u vertices, %zu bytes, "
                    "first at vertex %zu byte %zu; arrays %08x+%x %08x+%x %08x+%x\n",
                    known.key.at, known.key.lo, known.key.hi, known.key.a, batch.vertices, known.mesh->count, changed,
-                   i / 24, i % 24, found.read[0].at, found.read[0].size, found.read[1].at, found.read[1].size,
+                   i / each, i % each, found.read[0].at, found.read[0].size, found.read[1].at, found.read[1].size,
                    found.read[2].at, found.read[2].size);
     }
     meshes.drop(known);
@@ -2839,7 +3343,7 @@ void points_to_quads(const Gx::Impl& s, GxDrawCall& draw) {
     constexpr float kOffsets[8] = {0.f, 1 / 16.f, 1 / 8.f, 1 / 4.f, 1 / 2.f, 1.f, 1.f, 1.f};
     const uint32_t sizes = s.bp.regs[0x22];
     const float size = float(sizes >> 8 & 255) / 6.f, offset = kOffsets[sizes >> 19 & 7];
-    const GxRenderState& st = draw.state;
+    const GxRenderState& st = *draw.state;
     const float width = std::fabs(st.viewport[2]), height = std::fabs(st.viewport[3]);
     if (size <= 1.f || !(width > 0.f) || !(height > 0.f)) return;
     // A 16:9 picture is as wide as a 4:3 one here; what is square in the world stays square.
@@ -2870,14 +3374,14 @@ void points_to_quads(const Gx::Impl& s, GxDrawCall& draw) {
 #ifndef __SWITCH__
 struct MapCheck {  // FEPOR_MAP_CHECK=1: map.vert, line by line, against the CPU decoder
     const bool on = std::getenv("FEPOR_MAP_CHECK") != nullptr;
-    struct Kind { uint64_t draws = 0, vertices = 0, bad = 0; double pos = 0, col = 0, uv = 0; };
+    struct Kind { uint64_t draws = 0, vertices = 0, bad = 0; double pos = 0, col = 0, uv = 0, z = 0; };
     std::map<unsigned, Kind> kinds;
     uint64_t told = 0;
     void tell() {  // twenty seconds of play each time, the totals so far
         for (auto& [k, c] : kinds)
-            std::fprintf(stderr, "mapcheck: %s%s%s%s uvs %u%s: %llu draws, %llu vertices, worst position %.6f pixels, colour %.4f, coordinates %.6f, %llu draws off\n",
-                         k & 1 ? "float" : "s16", k & 2 ? " wide" : "", k & 4 ? " bare" : "", k & 8 ? " skip" : "", k >> 5 & 3, k & 16 ? "" : " ORTHO",
-                         (unsigned long long)c.draws, (unsigned long long)c.vertices, c.pos, c.col, c.uv, (unsigned long long)c.bad);
+            std::fprintf(stderr, "mapcheck: %s%s%s%s uvs %u%s: %llu draws, %llu vertices, worst position %.6f pixels, colour %.4f, coordinates %.6f, depth %.1f, %llu draws off\n",
+                         k & 1 ? "float" : "s16", k & 2 ? " wide" : "", k & 4 ? " bare" : "", k & 8 ? " skip" : "", k >> 5 & 7, k & 16 ? "" : " ORTHO",
+                         (unsigned long long)c.draws, (unsigned long long)c.vertices, c.pos, c.col, c.uv, c.z, (unsigned long long)c.bad);
     }
     void compare(const MapMesh& mesh, const MapUniform& u, const std::vector<GxVertex>& want, unsigned gens, const MapShape& shape, bool persp) {
         Kind& kind = kinds[shape.real | shape.wide << 1 | shape.bare << 2 | shape.skip << 3 | persp << 4 | shape.uvs << 5];
@@ -2886,23 +3390,25 @@ struct MapCheck {  // FEPOR_MAP_CHECK=1: map.vert, line by line, against the CPU
         const auto dot4 = [](const float* m, const float* v) { return m[0] * v[0] + m[1] * v[1] + m[2] * v[2] + m[3] * v[3]; };
         bool bad = false;
         for (uint32_t i = 0; i < mesh.count && i < want.size(); i++) {
-            const uint8_t* b = mesh.bytes[i];
+            const uint8_t* b = mesh.bytes[mesh.twice ? 2 * i : i];
             const auto s16 = [&](int at) { return float(int16_t(b[at] << 8 | b[at + 1])); };
             const auto f32 = [&](int at) { return std::bit_cast<float>(be32(b + at)); };
             const bool real = u.nm[0][3] == 0, wide = u.nm[2][3] < 0;
             float p[4] = {s16(0) * u.nm[0][3], s16(2) * u.nm[0][3], s16(4) * u.nm[0][3], 1}, n[4] = {0, 0, 0, 0};
             if (real) p[0] = f32(0), p[1] = f32(4), p[2] = f32(8);
-            const int raw = real ? 20 : 6;
+            const int raw = mesh.twice ? 32 : real ? 20 : 6;
             for (int k = 0; k < 3; k++) n[k] = float(int8_t(b[raw + k])) * (u.depth[2] / 64);
             if (wide && real) {
-                const int32_t q = int32_t(be32(b + 20));
+                const int32_t q = int32_t(be32(b + raw));
                 n[0] = float(q >> 21) / 1023 * u.depth[2], n[1] = float(q << 11 >> 21) / 1023 * u.depth[2], n[2] = float(q << 22 >> 22) / 511 * u.depth[2];
             } else if (wide) for (int k = 0; k < 3; k++) n[k] = s16(6 + 2 * k) * (u.depth[2] / 16384);
             const float a[3] = {s16(16) * std::fabs(u.nm[2][3]), s16(18) * std::fabs(u.nm[2][3]), 1}, bb[3] = {s16(20) * u.amb[3], s16(22) * u.amb[3], 1};
+            float cc[3] = {0, 0, 1}, ee[3] = {0, 0, 1};
+            if (u.lc[2][3] != 0) cc[0] = s16(24) * u.lc[0][3], cc[1] = s16(26) * u.lc[0][3], ee[0] = s16(28) * u.lc[1][3], ee[1] = s16(30) * u.lc[1][3];
             const int slot = real ? 0 : b[9];
             const float(*pm)[4] = u.pm; const float(*nm)[4] = u.nm;
             if (!wide && slot) pm = &u.tex[0][0] + (slot * 6 - 3), nm = pm + 3;
-            float view[4] = {dot4(pm[0], p), dot4(pm[1], p), dot4(pm[2], p), 1}, normal[3];
+            float view[4] = {to_view(pm[0], p), to_view(pm[1], p), to_view(pm[2], p), 1}, normal[3];
             for (int k = 0; k < 3; k++) normal[k] = nm[k][0] * n[0] + nm[k][1] * n[1] + nm[k][2] * n[2];
             float col[4];
             for (int k = 0; k < 4; k++) col[k] = (k < 3 ? u.flags[0] : u.flags[1]) != 0 ? b[12 + k] / 255.f : u.mat[k];
@@ -2930,11 +3436,15 @@ struct MapCheck {  // FEPOR_MAP_CHECK=1: map.vert, line by line, against the CPU
             for (int k = 0; k < 4; k++) cd = std::max(cd, (double)std::fabs(std::clamp(col[k], 0.f, 1.f) - std::clamp(v.col[0][k], 0.f, 1.f)));
             for (unsigned g = 0; g < gens && g < 5; g++) {
                 const int r = int(u.info[g][0]);
-                const float* from = r == 0 ? p : r == 1 ? n : r == 5 ? a : r == 6 ? bb : nullptr;
+                const float* from = r == 0 ? p : r == 1 ? n : r == 5 ? a : r == 6 ? bb : r == 7 ? cc : r == 8 ? ee : nullptr;
                 if (!from || u.info[g][1] != 0) continue;
                 const float q[4] = {from[0], from[1], u.info[g][2] != 0 ? from[2] : 1.f, 1};
                 for (int k = 0; k < 2; k++) ud = std::max(ud, (double)std::fabs(dot4(u.tex[g][k], q) - v.uv[g][k]) / std::max(1.f, std::fabs(v.uv[g][k])));
             }
+            // Depth in steps of the 24-bit buffer: the layers of a wall may be in one plane.
+            const float zc = fused(u.proj[2][2], view[2], u.proj[2][3]);
+            const float dz = w > 1 || u.proj[3][3] != 0 ? std::fabs((fused(zc, u.depth[0], w * u.depth[1]) - v.pos[2]) / w * kDepthSteps) : 0;
+            kind.z = std::max(kind.z, (double)dz);
             kind.pos = std::max(kind.pos, pos), kind.col = std::max(kind.col, cd), kind.uv = std::max(kind.uv, ud);
             bad |= pos > .05 || cd > .02 || ud > .01;
         }
@@ -2968,7 +3478,7 @@ struct FormatCensus {  // FEPOR_FORMATS=from:to frames: vertex formats and how t
     if (g_formats.to) return pos;
 #endif
     for (;;) {
-        while (size - pos >= 8) {
+        while (pos < size && d[pos] == 0 && size - pos >= 8) {
             uint64_t eight;
             std::memcpy(&eight, d + pos, 8);
             if (eight) {
@@ -2994,9 +3504,11 @@ struct FormatCensus {  // FEPOR_FORMATS=from:to frames: vertex formats and how t
             // One XF register or a block, all with their old values.
             const uint32_t h = be32(d + pos + 1);
             const size_t count = ((h >> 16) & 15) + 1, addr = h & 0xFFFF, bytes = 5 + 4 * count;
-            if (addr >= 0x1000 || addr + count > 0x1000 || size - pos < bytes) return pos;
+            if (size - pos < bytes) return pos;
+            const uint32_t* const old = addr + count <= 0x1000 ? &s.xf.mem[addr] : addr >= 0x1000 && addr + count <= 0x1060 ? &s.xf.regs[addr - 0x1000] : nullptr;
+            if (!old) return pos;
             for (size_t i = 0; i < count; ++i)
-                if (s.xf.mem[addr + i] != be32(d + pos + 5 + 4 * i)) return pos;
+                if (old[i] != be32(d + pos + 5 + 4 * i)) return pos;
             pos += bytes;
         } else {
             return pos;
@@ -3004,6 +3516,97 @@ struct FormatCensus {  // FEPOR_FORMATS=from:to frames: vertex formats and how t
         if (pos == size) return pos;
     }
 }
+
+// The register writes up to the next draw, list or command that does more than set a register. exec() keeps twenty
+// registers and 4 KB of stack for the draws; calling it for each of these small commands took a tenth of the time.
+[[gnu::noinline]] size_t run_registers(Gx::Impl& s, const uint8_t* d, size_t pos, const size_t size, const uint8_t* ram) {
+    while ((pos = skip_idle(s, d, pos, size)) < size) {
+        if (s.lost) return pos;
+#ifndef __SWITCH__
+        if (g_formats.to) return pos;
+#endif
+        const size_t left = size - pos;
+        const uint8_t* const at = d + pos;
+        const uint8_t op = at[0];
+        if (left < 6) return pos;
+        if (op == 0x61) {
+            const uint32_t word = be32(at + 1), reg = word >> 24;
+            uint32_t v = word & 0x00FFFFFFu;
+            if (reg == 0xFE) {
+                s.bp.mask = v;
+            } else {
+                if (reg >= 0x44 && reg < 0x80) return pos;  // see skip_idle()
+                if (__builtin_expect(s.bp.mask != 0xFFFFFFu, 0)) {
+                    v = (s.bp.regs[reg] & ~s.bp.mask) | (v & s.bp.mask);
+                    s.bp.mask = 0xFFFFFFu;
+                }
+                const bool changed = s.bp.regs[reg] != v;
+                s.bp.write(reg, v);
+                if (changed) s.state_dirty = true;
+            }
+            pos += 5;
+        } else if (op == 0x08) {
+            s.cp.load(at[1], be32(at + 2));
+            pos += 6;
+        } else if (op == 0x10) {
+            const uint32_t h = be32(at + 1);
+            const size_t count = ((h >> 16) & 15) + 1, addr = h & 0xFFFF;
+            if (left < 5 + 4 * count) return pos;
+            const auto before = s.xf.version;
+            for (size_t i = 0; i < count; i++) s.xf.write(addr + i, be32(at + 5 + 4 * i));
+            if (addr + count > 0x1000 && s.xf.version != before) s.state_dirty = true;
+            pos += 5 + 4 * count;
+        } else if (op == 0x20 || op == 0x28 || op == 0x30 || op == 0x38) {
+            const uint32_t v = be32(at + 1);
+            const size_t count = ((v >> 12) & 15) + 1, addr = v & 0xFFF, n = 12 + size_t(op - 0x20) / 8;
+            const uint64_t base = uint64_t(s.cp.array_base[n]) + uint64_t(v >> 16) * s.cp.array_stride[n];
+            for (size_t i = 0; i < count; i++)
+                if (base + 4 * i + 4 <= kRamLimit) s.xf.write(addr + i, be32(ram + base + 4 * i));
+            if (addr + count > 0x1000) s.state_dirty = true;
+            pos += 5;
+        } else {
+            return pos;
+        }
+    }
+    return pos;
+}
+
+#ifndef __SWITCH__
+// FEPOR_MATERIAL_CHECK=1: run the lists the slow way as well and compare all registers.
+ptrdiff_t exec(Gx::Impl& s, GxStats& stats, const uint8_t* d, size_t avail, const uint8_t* ram, GxSink* sink, int depth);
+static const bool g_material_check = std::getenv("FEPOR_MATERIAL_CHECK") != nullptr;
+static void check_material(Gx::Impl& s, GxStats& stats, size_t addr, const uint8_t* list, size_t size, const uint8_t* ram, GxSink* sink, int depth) {
+    static uint64_t looked = 0, wrong = 0;
+    static Xf xfBefore;
+    const Bp bp = s.bp;
+    const Cp cp = s.cp;
+    const bool dirty = s.state_dirty;
+    xfBefore = s.xf;
+    if (!s.run_material(addr, size, list, s.meshes.frame)) return;
+    static Xf xfFast;
+    const Bp bpFast = s.bp;
+    const Cp cpFast = s.cp;
+    const bool dirtyFast = s.state_dirty;
+    xfFast = s.xf;
+    s.bp = bp, s.cp = cp, s.xf = xfBefore, s.state_dirty = dirty;
+    for (size_t pos = 0; pos < size;) {
+        const ptrdiff_t n = exec(s, stats, list + pos, size - pos, ram, sink, depth + 1);
+        if (n == kNeedMore) break;
+        pos += size_t(n);
+    }
+    const Bp& a = bpFast; const Bp& b = s.bp;
+    const bool same = !std::memcmp(a.regs, b.regs, sizeof a.regs) && !std::memcmp(a.tev_regs, b.tev_regs, sizeof a.tev_regs) &&
+                      !std::memcmp(a.tev_raw, b.tev_raw, sizeof a.tev_raw) && !std::memcmp(a.konst, b.konst, sizeof a.konst) &&
+                      a.mask == b.mask && a.state_key == b.state_key && !std::memcmp(&cpFast, &s.cp, sizeof cpFast) &&
+                      !std::memcmp(xfFast.regs, s.xf.regs, sizeof xfFast.regs) && xfFast.material_key == s.xf.material_key &&
+                      xfFast.state_key == s.xf.state_key && (dirtyFast || !s.state_dirty) &&
+                      (xfFast.version != xfBefore.version || s.xf.version == xfBefore.version);
+    wrong += !same;
+    s.bp = bp, s.cp = cp, s.xf = xfBefore, s.state_dirty = dirty;  // and once more for real
+    if (++looked % 200000 == 0)
+        std::fprintf(stderr, "materials: %llu looked at, %llu wrong, %llu known, %llu run\n", (unsigned long long)looked, (unsigned long long)wrong, (unsigned long long)s.materials.known, (unsigned long long)s.materials.run);
+}
+#endif
 
 // Run one command at d[0..avail). Returns bytes consumed, or kNeedMore when the
 // command continues past the data present (a burst boundary or a truncated list).
@@ -3090,7 +3693,12 @@ ptrdiff_t exec(Gx::Impl& s, GxStats& stats, const uint8_t* d, size_t avail, cons
             if (depth < kMaxListDepth && addr <= kRamLimit && size <= kRamLimit - addr) {
                 const uint8_t* list = ram + addr;
                 size_t pos = 0;
-                while ((pos = skip_idle(s, list, pos, size)) < size) {
+                const bool material = size && size <= Gx::Impl::MaterialLists::kMost && list[0] == 0x61 && !s.lost;
+#ifndef __SWITCH__
+                if (material && __builtin_expect(g_material_check, 0)) check_material(s, stats, addr, list, size, ram, sink, depth);
+#endif
+                if (material && s.run_material(addr, size, list, s.meshes.frame)) return (ptrdiff_t)used;
+                while ((pos = run_registers(s, list, pos, size, ram)) < size) {
                     const ptrdiff_t n = exec(s, stats, list + pos, size - pos, ram, sink, depth + 1);
                     if (n == kNeedMore) break;  // a truncated list
                     pos += (size_t)n;
@@ -3113,7 +3721,9 @@ ptrdiff_t exec(Gx::Impl& s, GxStats& stats, const uint8_t* d, size_t avail, cons
         if (avail < 3) return kNeedMore;
         const size_t count = be16(d + 1);
         const uint32_t vat = op & 7;
-        auto& fc = s.fmt_cache[vat];
+        const uint64_t format = (uint64_t(s.cp.vcd_lo) << 32 | s.cp.vcd_hi) * 0x9E3779B97F4A7C15ull ^
+                                (uint64_t(s.cp.vat_a[vat]) << 32 | (s.cp.vat_b[vat] + s.cp.vat_c[vat])) * 0xD6E8FEB86659FD93ull;
+        auto& fc = s.fmt_cache[format >> 58];
         if (__builtin_expect(!fc.valid || fc.lo != s.cp.vcd_lo || fc.hi != s.cp.vcd_hi || fc.a != s.cp.vat_a[vat] ||
                                  fc.b != s.cp.vat_b[vat] || fc.c != s.cp.vat_c[vat],
                              0)) {
@@ -3166,14 +3776,23 @@ ptrdiff_t exec(Gx::Impl& s, GxStats& stats, const uint8_t* d, size_t avail, cons
                 fc.plan_valid = true;
             }
             if (s.state_dirty) {
-// Often a register changes and gets its old value back before the next draw. The same state
-                // keeps its number: the renderer then joins the draws.
-                static GxRenderState before;  // the decoder is one thread
-                before = draw.state;
-                s.bp.render_state(s.xf, draw.state);
-                draw.state.serial = before.serial;
-                if (!s.state_serial || before.ind || draw.state.ind || std::memcmp(&before, &draw.state, sizeof before))
-                    draw.state.serial = draw.state_serial = ++s.state_serial;
+                // Often a register changes and gets its old value back before the next draw.
+                const uint64_t key = s.bp.state_key + s.xf.state_key;
+                if (key != s.states.now || !draw.state) {
+                    draw.state = s.states.get(key, s.meshes.frame, s.state_serial, [&](GxRenderState& to) { s.bp.render_state(s.xf, to); });
+                    s.states.now = key;
+                }
+#ifndef __SWITCH__
+                static const bool check = std::getenv("FEPOR_STATE_CHECK") != nullptr;
+                if (__builtin_expect(check, 0)) {
+                    static uint64_t looked = 0, wrong = 0;
+                    static GxRenderState again;
+                    s.bp.render_state(s.xf, again);
+                    again.ind = again.ind && draw.state->ind && !std::memcmp(again.ind.get(), draw.state->ind.get(), sizeof(GxIndirect)) ? draw.state->ind : again.ind;
+                    wrong += !draw.state->same_used(again);
+                    if (++looked % 200000 == 0) std::fprintf(stderr, "states: %llu looked at, %llu wrong, %llu built, %llu different ones\n", (unsigned long long)looked, (unsigned long long)wrong, (unsigned long long)s.states.built, (unsigned long long)s.states.made);
+                }
+#endif
                 s.state_dirty = false;
             }
             const bool batching = gpuMapEnabled.load(std::memory_order_relaxed);
@@ -3196,7 +3815,7 @@ ptrdiff_t exec(Gx::Impl& s, GxStats& stats, const uint8_t* d, size_t avail, cons
                 stats.draws += known->groups;
                 stats.vertices += known->original;
                 draw.tlut_serial = s.tlut_serial;
-                if (sink) sink->on_draw(draw, ram, s.tluts);
+                if (sink) hand_over(s, draw, ram, *sink);
                 s.verts.swap(draw.vertices);
                 return (ptrdiff_t)known->consumed;
             }
@@ -3208,7 +3827,7 @@ ptrdiff_t exec(Gx::Impl& s, GxStats& stats, const uint8_t* d, size_t avail, cons
             const uint8_t* indices = merged ? batch.bytes : d + 3;
             static LineBatch lines;  // the decoder is one thread
             const bool points = prim == GxPrim::Points;
-            if (batching && (points || prim == GxPrim::LineStrip) && draw.state.perspective &&
+            if (batching && (points || prim == GxPrim::LineStrip) && draw.state->perspective &&
                 lines.collect(d, avail, size, points)) {
                 merged = true;
                 if (!points) draw.prim = GxPrim::Lines;
@@ -3221,7 +3840,7 @@ ptrdiff_t exec(Gx::Impl& s, GxStats& stats, const uint8_t* d, size_t avail, cons
             unsigned path = 0;
             auto decode = [&]<unsigned M>() {
                 decode_vertices<M>(path, fc.f, fc.layout, fc.plan, s.cp, s.xf, s.dec, ram, indices, submitted * size,
-                                   submitted, size, draw.state.nuv, draw.vertices, batch.repeats);
+                                   submitted, size, draw.state->nuv, draw.vertices, batch.repeats);
             };
             if (model && s.pack_draw(fc, ram, indices, submitted, known, batch.groups, batch.original,
                                      merged ? batch.consumed : need)) {
@@ -3230,15 +3849,15 @@ ptrdiff_t exec(Gx::Impl& s, GxStats& stats, const uint8_t* d, size_t avail, cons
                 if (__builtin_expect(g_map_check.on, 0)) {  // the CPU decoder's vertices for the same draw
                     unsigned any = 0;
                     decode_vertices<0>(any, fc.f, fc.layout, fc.plan, s.cp, s.xf, s.dec, ram, indices, submitted * size,
-                                       submitted, size, draw.state.nuv, draw.vertices, 0);
-                    g_map_check.compare(*draw.map, draw.setup->u, draw.vertices, draw.state.nuv, fc.shape, draw.state.perspective);
+                                       submitted, size, draw.state->nuv, draw.vertices, 0);
+                    g_map_check.compare(*draw.map, draw.setup->u, draw.vertices, draw.state->nuv, fc.shape, draw.state->perspective);
                     draw.vertices.clear();
                 }
 #endif
             } else {
                 auto exact = [&]<unsigned M>() {
                     const auto& k = mapFormats[M];
-                    if (path || fc.lo != k.lo || fc.hi != k.hi || fc.a != k.a || fc.b != k.b || fc.c != k.c || draw.state.nuv != k.uv) return;
+                    if (path || fc.lo != k.lo || fc.hi != k.hi || fc.a != k.a || fc.b != k.b || fc.c != k.c || draw.state->nuv != k.uv) return;
                     decode.template operator()<M>();
                 };
                 [&]<unsigned... I>(std::integer_sequence<unsigned, I...>) {
@@ -3248,21 +3867,21 @@ ptrdiff_t exec(Gx::Impl& s, GxStats& stats, const uint8_t* d, size_t avail, cons
             }
             if (draw.prim == GxPrim::Points && !draw.map) points_to_quads(s, draw);
 #ifndef __SWITCH__
-                if (static int n = std::getenv("FEPOR_FILMS") ? 12 : 0; n > 0 && draw.state.used_tex && g_stats.game_frames > 60) {
+                if (static int n = std::getenv("FEPOR_FILMS") ? 12 : 0; n > 0 && draw.state->used_tex && g_stats.game_frames > 60) {
                     n--;
-                    std::fprintf(stderr, "film draw: stages %u used %x vertices %zu viewport %.0f %.0f %.0f %.0f", draw.state.num_tev_stages, draw.state.used_tex, draw.vertices.size(), draw.state.viewport[0], draw.state.viewport[1], draw.state.viewport[2], draw.state.viewport[3]);
-                    for (int m = 0; m < 4; m++) if (draw.state.used_tex >> m & 1) std::fprintf(stderr, " | %d: format %u %ux%u", m, draw.state.textures[m].format, draw.state.textures[m].width, draw.state.textures[m].height);
+                    std::fprintf(stderr, "film draw: stages %u used %x vertices %zu viewport %.0f %.0f %.0f %.0f", draw.state->num_tev_stages, draw.state->used_tex, draw.vertices.size(), draw.state->viewport[0], draw.state->viewport[1], draw.state->viewport[2], draw.state->viewport[3]);
+                    for (int m = 0; m < 4; m++) if (draw.state->used_tex >> m & 1) std::fprintf(stderr, " | %d: format %u %ux%u", m, draw.state->textures[m].format, draw.state->textures[m].width, draw.state->textures[m].height);
                     std::fprintf(stderr, "\n");
                 }
 #endif
-            if (__builtin_expect(draw.state.wide2d && submitted <= 16, 0)) {
-                if (draw.state.used_tex) cover_wide_picture(draw);
+            if (__builtin_expect(draw.state->wide2d && submitted <= 16, 0)) {
+                if (draw.state->used_tex) cover_wide_picture(draw);
                 else if (submitted == 4) widen_layer(draw);
             }
 #ifndef __SWITCH__
             if (g_census.on) g_census.draw(s.bp.regs, batch.groups);
             if (g_formats.on()) {
-                auto& e = g_formats.n[{fc.lo, fc.hi, fc.a, fc.b, fc.c, draw.state.nuv, path | (unsigned)prim << 8, (unsigned)depth << 8 | model | fc.plan.need_normal << 1 | s.dec.chans[0].lit << 2 | s.dec.chans[0].attenuated << 3 | (unsigned)s.dec.chans[0].n_lights << 4 | (unsigned)s.dec.chans[0].vertex_alpha << 12 | (unsigned)s.dec.num_tex << 16}];
+                auto& e = g_formats.n[{fc.lo, fc.hi, fc.a, fc.b, fc.c, draw.state->nuv, path | (unsigned)prim << 8, (unsigned)depth << 8 | model | fc.plan.need_normal << 1 | s.dec.chans[0].lit << 2 | s.dec.chans[0].attenuated << 3 | (unsigned)s.dec.chans[0].n_lights << 4 | (unsigned)s.dec.chans[0].vertex_alpha << 12 | (unsigned)s.dec.num_tex << 16}];
                 e[0]++, e[1] += batch.groups, e[2] += submitted;
             }
 #endif
@@ -3270,7 +3889,7 @@ ptrdiff_t exec(Gx::Impl& s, GxStats& stats, const uint8_t* d, size_t avail, cons
             stats.vertices += merged ? batch.original : count;
             draw.tlut_serial = s.tlut_serial;
             if (boxed) g_box.add(draw);
-            if (sink && (draw.map || !draw.vertices.empty())) sink->on_draw(draw, ram, s.tluts);
+            if (sink && (draw.map || !draw.vertices.empty())) hand_over(s, draw, ram, *sink);
             s.verts.swap(draw.vertices);
             if (merged) return (ptrdiff_t)batch.consumed;
         }
@@ -3307,27 +3926,36 @@ Gx::~Gx() {
 void Gx::feed(const uint8_t* data, size_t len, const uint8_t* ram, GxSink* sink) {
     stats.bytes += len;
     Impl& s = *impl_;
-    if (s.buf.empty()) {
-        // Common case: the previous burst ended on a command boundary. Decode in place.
-        size_t pos = 0;
-        while ((pos = skip_idle(s, data, pos, len)) < len) {
-            const ptrdiff_t n = exec(s, stats, data + pos, len - pos, ram, sink, 0);
-            if (n == kNeedMore) break;
-            pos += (size_t)n;
+    s.meshes.ram = ram;
+    if (!s.buf.empty()) {
+        // The last burst ended inside a command. Put that one together, with a little more at a time, and go on in place.
+        const size_t held = s.buf.size();
+        size_t taken = 0, pos = 0;
+        while (pos < held) {
+            const ptrdiff_t n = exec(s, stats, s.buf.data() + pos, s.buf.size() - pos, ram, sink, 0);
+            if (n != kNeedMore) {
+                pos += (size_t)n;
+                continue;
+            }
+            if (taken == len) {  // still not all of it
+                if (pos) s.buf.erase(s.buf.begin(), s.buf.begin() + (ptrdiff_t)pos);
+                return;
+            }
+            const size_t more = std::min(len - taken, std::max<size_t>(64, taken));
+            s.buf.insert(s.buf.end(), data + taken, data + taken + more);
+            taken += more;
         }
-        if (pos < len) s.buf.assign(data + pos, data + len);
-        return;
+        s.buf.clear();
+        data += pos - held;
+        len -= pos - held;
     }
-    if (len != 0) s.buf.insert(s.buf.end(), data, data + len);
     size_t pos = 0;
-    while (pos < s.buf.size()) {
-        const ptrdiff_t n = exec(s, stats, s.buf.data() + pos, s.buf.size() - pos, ram, sink, 0);
+    while ((pos = run_registers(s, data, pos, len, ram)) < len) {
+        const ptrdiff_t n = exec(s, stats, data + pos, len - pos, ram, sink, 0);
         if (n == kNeedMore) break;
         pos += (size_t)n;
     }
-    // What is left (a command split between two bursts) moves to the front.
-    if (pos == s.buf.size()) s.buf.clear();
-    else if (pos > 0) s.buf.erase(s.buf.begin(), s.buf.begin() + (ptrdiff_t)pos);
+    if (pos < len) s.buf.assign(data + pos, data + len);
 }
 
 }  // namespace fepor::rt

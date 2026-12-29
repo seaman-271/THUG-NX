@@ -34,8 +34,7 @@ constexpr uint16_t kGcStart = 0x1000;
 // maps to the GameCube D-pad; the sticks map to the main stick and C stick.
 constexpr struct { u64 from; uint16_t to; } kButtons[] = {
     {HidNpadButton_A, kGcA}, {HidNpadButton_B, kGcB}, {HidNpadButton_X, kGcX}, {HidNpadButton_Y, kGcY},
-    {HidNpadButton_L | HidNpadButton_ZL, kGcL}, {HidNpadButton_R | HidNpadButton_ZR, kGcR},
-    {HidNpadButton_StickL, kGcZ}, {HidNpadButton_Plus, kGcStart},
+    {HidNpadButton_L, kGcL}, {HidNpadButton_R, kGcR}, {HidNpadButton_Plus, kGcStart},
     {HidNpadButton_Left, kGcLeft}, {HidNpadButton_Right, kGcRight}, {HidNpadButton_Down, kGcDown}, {HidNpadButton_Up, kGcUp}};
 uint16_t map_buttons(u64 b) {
     uint16_t g = 0;
@@ -44,27 +43,15 @@ uint16_t map_buttons(u64 b) {
     return g;
 }
 
-// The buttons while playing, those of the PlayStation 2 (thug.cpp). L and R together
-// are L1 + R1: off the board and on again. ZL and ZR are L2 and R2.
-// After L + R neither turns or reverts until both are let go: they never go up at the same time.
-uint32_t play_buttons(u64 b, bool& chord) {
+// The buttons of the PlayStation 2 (thug.cpp): the faces while playing, L1, R1, L2 and R2 everywhere.
+uint32_t play_buttons(u64 b) {
     using namespace fepor::rt;
+    constexpr struct { u64 from; uint32_t to; } kPlay[] = {
+        {HidNpadButton_B, kPlayCross}, {HidNpadButton_Y, kPlaySquare}, {HidNpadButton_A, kPlayCircle}, {HidNpadButton_X, kPlayTriangle},
+        {HidNpadButton_L, kPlayL1}, {HidNpadButton_R, kPlayR1}, {HidNpadButton_ZL, kPlayL2}, {HidNpadButton_ZR, kPlayR2}};
     uint32_t p = 0;
-    if (b & HidNpadButton_B) p |= kPlayCross;
-    if (b & HidNpadButton_Y) p |= kPlaySquare;
-    if (b & HidNpadButton_A) p |= kPlayCircle;
-    if (b & HidNpadButton_X) p |= kPlayTriangle;
-    if (b & HidNpadButton_ZL) p |= kPlayL2;
-    if (b & HidNpadButton_ZR) p |= kPlayR2;
-    constexpr u64 both = HidNpadButton_L | HidNpadButton_R;
-    if ((b & both) == both) {
-        chord = true;
-        return p | kPlayZ | kPlaySelect;
-    }
-    chord &= (b & both) != 0;
-    if (chord) b &= ~both;
-    if (b & HidNpadButton_L) p |= kPlayL1;
-    if (b & HidNpadButton_R) p |= kPlayR1;
+    for (const auto& k : kPlay)
+        if (b & k.from) p |= k.to;
     return p;
 }
 
@@ -84,13 +71,14 @@ uint64_t pack(const fepor::rt::PadState& p) {
 // The motors of a player's controller, whichever kind it is now. The GameCube has one motor, on or off.
 class Rumble {
 public:
-    explicit Rumble(HidNpadIdType id) : id_(id) {}
+    explicit Rumble(int player) : player_(player) {}
 
     // shake: rt::pad_shake
-    void set(const PadState& pad, bool on, uint16_t shake) {
+    // number: the controller's, when it is not the console itself
+    void set(const PadState& pad, HidNpadIdType number, bool on, uint16_t shake) {
         if (on && !shake) shake = 70 << 8;
         if (!on) shake = 0;
-        const HidNpadIdType id = padIsHandheld(&pad) ? HidNpadIdType_Handheld : id_;
+        const HidNpadIdType id = padIsHandheld(&pad) ? HidNpadIdType_Handheld : number;
         const u32 styles = padGetStyleSet(&pad);
         u32 style = 0;
         if (id == HidNpadIdType_Handheld) style = HidNpadStyleTag_NpadHandheld;
@@ -107,7 +95,7 @@ public:
             if (style) {
                 const Result r = hidInitializeVibrationDevices(motors_, motors, id, HidNpadStyleTag(style));
                 if (R_SUCCEEDED(r)) count_ = motors;
-                fepor::rt::log_printf("rumble: controller %d, kind %x, %d motors (%x)\n", int(id_) + 1, style, int(count_), r);
+                fepor::rt::log_printf("rumble: controller %d, kind %x, %d motors (%x)\n", player_, style, int(count_), r);
             }
         }
         if (shake != shake_) send(shake);
@@ -125,7 +113,7 @@ private:
         const Result r = hidSendVibrationValues(motors_, both, count_);
         if (R_FAILED(r) && !std::exchange(told_, true)) fepor::rt::log_printf("rumble: not sent (%x)\n", r);
     }
-    const HidNpadIdType id_;
+    const int player_;
     HidNpadIdType used_{};
     u32 style_ = 0;
     HidVibrationDeviceHandle motors_[2]{};
@@ -135,20 +123,25 @@ private:
 };
 
 struct Player {
-    explicit Player(HidNpadIdType id) : rumble(id) {}
+    explicit Player(int number) : rumble(number) {}
 
-    PadState pad;
     Rumble rumble;
     uint64_t last_packed = ~0ull;
     u64 prev_buttons = 0, suppress = 0;
     uint16_t stable_buttons = 0;
     uint64_t release_at[16]{};
     uint64_t minus_at = 0;  // tick of the Minus press being held, 0 when none
-    bool chord = false, connected = false;
+    uint64_t select_until = 0;  // Minus was pressed shortly: Select, the Z of the GameCube in menus
+    bool connected = false;
+
+    void select(int port, u64 tick) {
+        fepor::rt::camera_button[port] = true;
+        select_until = tick + armNsToTicks(60000000ull);
+    }
 
     // b: the Switch buttons that count. Press immediately. Debounce releases independently so a second
     // button cannot restart the first button's timer.
-    fepor::rt::PadState game_pad(u64 b, u64 tick, bool neutral) {
+    fepor::rt::PadState game_pad(const PadState& pad, u64 b, u64 tick, bool neutral) {
         fepor::rt::PadState ps{};
         if (neutral) {
             stable_buttons = 0;
@@ -172,7 +165,7 @@ struct Player {
         }
         const auto l = padGetStickPos(&pad, 0);
         const auto r = padGetStickPos(&pad, 1);
-        ps.buttons = stable_buttons;
+        ps.buttons = stable_buttons | (tick < select_until ? kGcZ : 0);
         ps.sx = axis(l.x);
         ps.sy = axis(l.y);
         ps.cx = axis(r.x);
@@ -200,18 +193,32 @@ struct Input::Impl {
     std::thread thread;
 
     void run() {
-        fepor::rt::pin_thread("input", 2, 0x2B);
+        fepor::rt::pin_thread("input", fepor::rt::help_core(2), 0x2B);
         padConfigureInput(fepor::rt::kPads, HidNpadStyleSet_NpadStandard);
-        Player first(HidNpadIdType_No1), second(HidNpadIdType_No2);
-        padInitializeDefault(&first.pad);  // No. 1 and the console itself
-        padInitialize(&second.pad, HidNpadIdType_No2);
+        Player first(1), second(2);
+        PadState either, console, one, two;
+        padInitializeDefault(&either);  // No. 1 and the console itself
+        padInitialize(&console, HidNpadIdType_Handheld);
+        padInitialize(&one, HidNpadIdType_No1);
+        padInitialize(&two, HidNpadIdType_No2);
+        bool split = false;
         bool shown = false;  // the menu, one turn ago
 
         while (running.load(std::memory_order_relaxed)) {
-            padUpdate(&first.pad);
-            padUpdate(&second.pad);
-            fepor::rt::pro_controller.store(!padIsHandheld(&first.pad) && padGetStyleSet(&first.pad) & HidNpadStyleTag_NpadFullKey, std::memory_order_relaxed);
-            const u64 rawButtons = padGetButtons(&first.pad);
+            padUpdate(&either);
+            padUpdate(&console);
+            padUpdate(&one);
+            padUpdate(&two);
+            // With its own Joy-Cons on, the console calls the first other controller No. 1. That one is there for the
+            // second player: the game can offer "2 Player". Alone, both of them move the only player.
+            const bool beside = padIsHandheld(&console) && padIsConnected(&one) && !padIsConnected(&two);
+            const bool apart = beside && (fepor::rt::two_players.load(std::memory_order_relaxed) || fepor::rt::second_picks.load(std::memory_order_relaxed));
+            if (std::exchange(split, apart) != apart) first.suppress = second.suppress = ~0ull;  // until let go
+            const PadState& pad1 = apart ? console : either;
+            const PadState& pad2 = beside ? one : two;
+            const HidNpadIdType number2 = beside ? HidNpadIdType_No1 : HidNpadIdType_No2;
+            fepor::rt::pro_controller.store(!padIsHandheld(&pad1) && padGetStyleSet(&pad1) & HidNpadStyleTag_NpadFullKey, std::memory_order_relaxed);
+            const u64 rawButtons = padGetButtons(&pad1);
             first.suppress &= rawButtons;
             u64 b = rawButtons & ~first.suppress;
             const u64 tick = armGetSystemTick();
@@ -239,7 +246,7 @@ struct Input::Impl {
             // in the settings); one press closes it.
             // Let go sooner it is the Select of the PlayStation: the next angle of the camera.
             uint64_t& minus_at = first.minus_at;
-            if (minus_at && !was && !(b & HidNpadButton_Minus)) fepor::rt::camera_button[0] = true;
+            if (minus_at && !was && !(b & HidNpadButton_Minus)) first.select(0, tick);
             if (was || !(b & HidNpadButton_Minus)) minus_at = 0;
             else if (pressed & HidNpadButton_Minus) minus_at = tick;
             const bool held = minus_at && (!ms.menuhold.load() || armTicksToNs(tick - minus_at) >= 500000000ull);
@@ -268,26 +275,29 @@ struct Input::Impl {
             const bool menu_open = was || closed || typing || ms.open.load();
 
             fepor::rt::autosave.store(ms.autosave.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            fepor::rt::turn_x.store(ms.turnX.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            fepor::rt::turn_y.store(ms.turnY.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            fepor::rt::unlock_all.store(ms.unlock.load(std::memory_order_relaxed), std::memory_order_relaxed);
             fepor::rt::skip_films.store(ms.films.load(std::memory_order_relaxed), std::memory_order_relaxed);
-            first.send(0, first.game_pad(b, tick, menu_open), true, play_buttons(menu_open ? 0 : b, first.chord));
+            first.send(0, first.game_pad(pad1, b, tick, menu_open), true, play_buttons(menu_open ? 0 : b));
 
             // The second controller: the same buttons, but the settings and the reset are the first one's.
-            const bool there = padIsConnected(&second.pad);
-            second.suppress &= there ? padGetButtons(&second.pad) : 0;
-            const u64 b2 = there ? padGetButtons(&second.pad) & ~second.suppress : 0;
-            if (b2 & ~second.prev_buttons & HidNpadButton_Minus && !menu_open) fepor::rt::camera_button[1] = true;
+            const bool there = padIsConnected(&pad2), own = there && (apart || !beside);
+            second.suppress &= own ? padGetButtons(&pad2) : 0;
+            const u64 b2 = own ? padGetButtons(&pad2) & ~second.suppress : 0;
+            if (b2 & ~second.prev_buttons & HidNpadButton_Minus && !menu_open) second.select(1, tick);
             second.prev_buttons = b2;
-            const bool still = menu_open || !there;
-            second.send(1, second.game_pad(b2, tick, still), there, play_buttons(still ? 0 : b2, second.chord));
+            const bool still = menu_open || !own;
+            second.send(1, second.game_pad(pad2, b2, tick, still), there, play_buttons(still ? 0 : b2));
 
-            first.rumble.set(first.pad, !menu_open && fepor::rt::pad_motor[0].load(std::memory_order_relaxed),
+            first.rumble.set(pad1, HidNpadIdType_No1, !menu_open && fepor::rt::pad_motor[0].load(std::memory_order_relaxed),
                              fepor::rt::pad_shake[0].load(std::memory_order_relaxed));
-            second.rumble.set(second.pad, !menu_open && fepor::rt::pad_motor[1].load(std::memory_order_relaxed),
+            second.rumble.set(pad2, number2, !menu_open && own && fepor::rt::pad_motor[1].load(std::memory_order_relaxed),
                               fepor::rt::pad_shake[1].load(std::memory_order_relaxed));
             svcSleepThread(4'000'000LL);  // 250 samples per second
         }
-        first.rumble.set(first.pad, false, 0);
-        second.rumble.set(second.pad, false, 0);
+        first.rumble.set(either, HidNpadIdType_No1, false, 0);
+        second.rumble.set(two, HidNpadIdType_No2, false, 0);
     }
 };
 

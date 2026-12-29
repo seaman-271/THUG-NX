@@ -34,6 +34,9 @@ uint64_t memory_stamp(uint32_t at, uint32_t n);
 /// The same for blocks of 64 KiB: quicker, but it also changes for neighbours. Take it before
 /// memory_stamp().
 uint64_t memory_stamp_blocks(uint32_t at, uint32_t n);
+/// How many times memory_written() was called, and whether none of the calls since `then` was for these bytes.
+uint32_t memory_writes();
+bool memory_older(uint32_t at, uint32_t n, uint32_t then);
 
 /// The game moved `n` bytes in its memory (offsets into the host's buffer), as it does when it
 /// tidies up. Pictures taken from the screen are not in that memory, so the renderer has to move them itself.

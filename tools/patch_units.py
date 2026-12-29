@@ -8,6 +8,7 @@ names = [a for f in ('native', 'thug') for a in re.findall(r'^(?:NATIVE|HOOK)\((
 done = 0
 for f in sorted(glob.glob(d + '/unit_*.cpp')):
     s = t = open(f).read()
+    s = re.sub(r'^void f_([0-9a-f]{8})_exact\(', lambda m: m[0] if m[1] in names else f'void f_{m[1]}(', s, flags=re.M)  # no longer replaced
     for a in names:
         s, n = re.subn(rf'^void f_{a}\(Context& __restrict c\) {{', f'void f_{a}_exact(Context& __restrict c) {{', s, flags=re.M)
         done += n or s.count(f'\nvoid f_{a}_exact(')
@@ -25,5 +26,18 @@ walk = re.compile(r'(    r\[9\] = ld32\(m, \(r\[28\] \+ 0x50u\)\);\n    r\[\d+\]
 for f in glob.glob(d + '/unit_*.cpp'):
     s = open(f).read(); t = walk.sub(r'\1    ahead(m, (\2 + r[9] + 48u));\n', s)
     if s != t: open(f, 'w').write(t)
+# Spine transfers, acid drops and leaving a ramp: the GameCube wants L1 and R1 at once, the PlayStation 2 L2 or R2.
+pairs = 0
+for f in glob.glob(d + '/unit_*.cpp'):
+    s = open(f).read(); t = s
+    for a in ('8019379c', '8019d0e0'):
+        i = s.find(f'\nvoid f_{a}(')
+        if i < 0: continue
+        j = s.find('\n}\n', i)
+        body, n = re.subn(r'r\[0\] = ld32\(m, \((r\[2[67]\]) \+ 0x(?:98|104)u\)\);', r'r[0] = ld32(m, (\1 + 0xbcu)) | ld32(m, (\1 + 0x128u));  // L2 or R2', s[i:j])
+        s = s[:i] + body + s[j:]
+        pairs += body.count('// L2 or R2')
+    if s != t: open(f, 'w').write(s)
+assert pairs == 10, pairs
 print('native names', done, 'of', len(names))
 sys.exit(done != len(names))

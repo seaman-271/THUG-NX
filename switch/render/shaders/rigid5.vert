@@ -50,14 +50,15 @@ vec3 coord(int i, vec3 p, vec3 n, vec3 color, vec2 a, vec2 b) {
     return vec3(dot(V.tex[k],q),dot(V.tex[k+1],q),t.w!=0.0?dot(V.tex[k+2],q):1.0);
 }
 vec4 packColor(vec4 c) {return floor(clamp(c,0.0,1.0)*255.0+0.5)/255.0;}
+// Positions to the last bit as in to_view() and after it in gx.cpp, see there: each step in this order.
+float to_view(vec4 m, vec3 p) {return fma(m.z,p.z,fma(m.y,p.y,fma(m.x,p.x,m.w)));}
 void main() {
     vec3 p=vec3(s16(b0.xy),s16(b0.zw),s16(b1.xy))*V.nm[0].w;
     ivec3 raw=ivec3(b1.zw,b2.x);
     vec3 n=vec3(bitfieldExtract(raw,0,8))*(V.depth.z/64.0);
     vec2 a=vec2(s16(b4.xy),s16(b4.zw))*abs(V.nm[2].w);
     vec2 b=vec2(s16(b5.xy),s16(b5.zw))*V.amb.w;
-    vec4 point=vec4(p,1);
-    vec3 view=vec3(dot(V.pm[0],point),dot(V.pm[1],point),dot(V.pm[2],point));
+    vec3 view=vec3(to_view(V.pm[0],p),to_view(V.pm[1],p),to_view(V.pm[2],p));
     vec3 normal=vec3(dot(V.nm[0].xyz,n),dot(V.nm[1].xyz,n),dot(V.nm[2].xyz,n));
     vec4 col=vec4(V.flags.x!=0.0?b3.rgb:V.mat.rgb,V.flags.y!=0.0?b3.a:V.mat.a);
     if(V.flags.w!=0.0) {
@@ -77,14 +78,13 @@ void main() {
     v_uv3=coord(3,p,n,col.rgb,a,b);
     v_uv4=coord(4,p,n,col.rgb,a,b);
     float w=-view.z;
-    vec2 xy=vec2(V.proj[0].x*view.x+V.proj[0].z*view.z,V.proj[1].y*view.y+V.proj[1].z*view.z);
-    float z=V.proj[2].z*view.z+V.proj[2].w;
+    vec2 xy=vec2(fma(V.proj[0].z,view.z,V.proj[0].x*view.x),fma(V.proj[1].z,view.z,V.proj[1].y*view.y));
+    float z=fma(V.proj[2].z,view.z,V.proj[2].w);
     // Not clamped here: a triangle that reaches behind the camera would get a tilted
     // depth. The rasterizer clamps per pixel (depthClampEnable).
-    float depth=((w!=0.0?z/w:0.0)*V.depth.x+V.depth.y)/16777215.0;
-    vec2 screen=V.vp.xy+(vec2(0.5)+xy*(1.0/w)*vec2(0.5,-0.5))*V.vp.zw;
-    gl_Position=vec4((screen.x/V.efb.x-1.0)*w,(1.0-screen.y/264.0)*w,depth*w,w);
+    float depth=fma(z,V.depth.x,w*V.depth.y);
+    gl_Position=vec4(fma(xy.x,V.efb.x,w*V.efb.y),fma(xy.y,V.efb.z,w*V.efb.w),depth,w);
 #ifdef FOG
-    write_fog((z*V.depth.x+V.depth.y*w)/16777215.0,w,screen.x);
+    write_fog(depth,w,V.vp.x+(xy.x/w*0.5+0.5)*V.vp.z);
 #endif
 }

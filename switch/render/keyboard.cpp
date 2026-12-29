@@ -47,6 +47,7 @@ bool ask(const fepor::rt::KeyboardAsk& a) {
     thread = std::thread([a] {
         SwkbdConfig config;
         char typed[512] = {};
+        const uint64_t begin = armGetSystemTick();
         Result r = swkbdCreate(&config, 0);
         if (R_SUCCEEDED(r)) {
             swkbdConfigMakePresetDefault(&config);
@@ -62,7 +63,9 @@ bool ask(const fepor::rt::KeyboardAsk& a) {
         if (text.size() > size_t(a.max)) text.resize(size_t(a.max));
         const bool good = R_SUCCEEDED(r) && int(text.size()) >= a.min;
         fepor::rt::log_printf("keyboard: %s (%x)\n", good ? "accepted" : "closed", r);
-        fepor::rt::keyboard_answer(good, std::move(text));
+        // Nobody closes it this fast: it never came up.
+        const bool failed = R_FAILED(r) && armTicksToNs(armGetSystemTick() - begin) < 300000000ull;
+        fepor::rt::keyboard_answer(good, std::move(text), failed);
     });
     return true;
 }

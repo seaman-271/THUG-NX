@@ -331,7 +331,7 @@ void fb_draw(const Event& ev) {
             break;
         }
     TexSnap white;
-    const TexSnap* snp = (m >= 0 && ev.snap[m] && ev.snap[m]->w) ? ev.snap[m].get() : nullptr;
+    const TexSnap* snp = (m >= 0 && ev.snap[m] && ev.snap[m]->w) ? ev.snap[m] : nullptr;
     if (!snp) {
         white.w = white.h = 1;
         white.rgba = {255, 255, 255, 255};
@@ -603,16 +603,15 @@ int main(int argc, char** argv) {
     double tex_frame_px = 0, tex_battle_px = 0;
     uint64_t tex_frame_draws = 0, tex_frame_multi = 0, tex_battle_frames = 0;
     std::thread consumer([&] {
-        std::vector<Event> batch;
-        batch.reserve(512);
+        std::vector<fepor::rt::EventGroup*> batch;
         while (!done.load()) {
             if (q->stopped()) break;
-            batch.clear();
             if (!q->take(batch)) {
                 q->wait(1);
                 continue;
             }
-            for (const Event& ev : batch) {
+            for (const fepor::rt::EventGroup* group : batch) for (size_t place = 0; place < group->count; place++) {
+                const Event& ev = group->events[place];
                 c.events++;
                 if (g_fb_on) {
                     if (ev.kind == EventKind::Clear && ev.clear_color) fb_clear(ev.rgba[0], ev.rgba[1], ev.rgba[2]);
@@ -952,8 +951,9 @@ int main(int argc, char** argv) {
                  (unsigned long long)c.same_state, (unsigned long long)(g_guest_perf.gx_feed_ns.load() / 1000000ull));
     bool ok = c.bad == 0 && c.draws > 0 && c.presents > 0 && c.presents == frames &&
               // Batching joins several game draws into one event.
-              (gpuMapEnabled.load() ? c.draws - c.pokes <= gx.draws : c.draws - c.pokes + q->collected() == gx.draws) && c.copies + c.presents == gx.copies;
+              (gpuMapEnabled.load() ? c.draws - c.pokes <= gx.draws : c.draws - c.pokes + q->collected() == gx.draws) && c.copies + c.presents + q->late_copies() == gx.copies;
     std::fprintf(stderr, "queue: %llu pictures written by the CPU\n", (unsigned long long)c.pokes);
+    if (q->late_copies()) std::fprintf(stderr, "queue: %llu copies after the stop\n", (unsigned long long)q->late_copies());
     if (!ok) std::fprintf(stderr, "queue: joined %llu, frames %llu, presents %llu\n", (unsigned long long)q->collected(), (unsigned long long)frames, (unsigned long long)c.presents);
     if (c.bad) std::fprintf(stderr, "queue: %llu BAD events\n", (unsigned long long)c.bad);
     std::fprintf(stderr, "queue: %s\n", ok ? "ok" : "FAIL");

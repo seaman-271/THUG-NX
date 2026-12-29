@@ -153,16 +153,14 @@ def controls(draw):
     label(p, left, 194, "MOVE PIECE\nBRAKE / LEAN", "l", at["LS"])
     label(p, left, 248, "CHANGE PIECE IN SET", "l", at["PAD_H"])
     label(p, left, 298, "CHANGE SET OF PIECES", "l", at["PAD_V"])
-    label(p, right, 150, "LOWER GROUND", "r", at["R"])
+    label(p, right, 150, "ZOOM IN", "r", at["R"])
     label(p, right, 184, "ROTATE PIECE", "r", at["X"], at["Y"])
     label(p, right, 218, "PLACE PIECE", "r", at["A"])
     label(p, right, 254, "DELETE PIECE", "r", at["B"])
     label(p, right, 298, "MOVE CAMERA", "r", at["RS"])
-    for x, key, what in ((left, "L", "ZOOM IN"), (right - 158, "R", "ZOOM OUT")):
+    for x, key, what in ((left, "ZL", "LOWER GROUND"), (right - 158, "ZR", "ZOOM OUT")):
         p.cell(bb.shoulder(key), x + 14, 114, 27)
-        p.text(x + 36, 113, "+", 17, LIGHT, edge=1.6)
-        p.cell(bb.stick("L", press=True), x + 58, 114, 27)
-        p.text(x + 78, 114, what, 17, BLUE, "lm", 1.6)
+        p.text(x + 36, 114, what, 17, BLUE, "lm", 1.6)
     return p.im.resize((640, H), Image.Resampling.LANCZOS)  # loading_art.cpp draws the background
 
 

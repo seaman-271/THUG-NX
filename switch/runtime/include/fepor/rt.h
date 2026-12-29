@@ -10,6 +10,7 @@
 #include <csetjmp>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <string>
@@ -55,6 +56,10 @@ void log_thread_core(const char* name);
 /// pin the calling host thread to one application core (0..2) and, when
 /// prio >= 0, set its priority; then log the result. No-op off the console.
 void pin_thread(const char* name, int core, int prio);
+// A program has the cores 0 to 2. Started through a forwarder that asks for all four it has core 3 too, which it
+// shares with the system. Everything but the game, the decoder and the renderer then goes there.
+bool four_cores();
+inline int help_core(int otherwise) { return four_cores() ? 3 : otherwise; }
 
 // ---- guest-side time spent in the Switch renderer's producer (frame_queue.cpp,
 // gx.cpp, hw.cpp): printed and reset by the renderer's stats line (frame_queue.cpp).
@@ -82,7 +87,7 @@ struct GuestPerf {
 };
 extern GuestPerf g_guest_perf;
 // Handles of the guest, GX worker and renderer threads for the profiler (Switch only), 0 until they run.
-extern std::atomic<uint32_t> g_profiled_threads[3];
+extern std::atomic<uint32_t> g_profiled_threads[4];
 
 // ---- trace.cpp: FEPOR_TRACE=hw,calls,irq,vi,di,switch,gxstats
 struct Trace {
@@ -180,7 +185,36 @@ struct GxRenderState {
     GxFog fog;
     bool perspective = true;
     GxTextureDesc textures[8];
+
+    // Stages and textures that nothing uses hold leftovers: they are neither copied nor compared. They are half of it.
+    static constexpr size_t kPlain = sizeof ind;  // from here on plain bytes
+    template <class F>
+    static bool each_used(const GxRenderState& of, F&& part) {
+        const char* const at = reinterpret_cast<const char*>(&of);
+        const size_t stages = reinterpret_cast<const char*>(of.tev) - at, swaps = reinterpret_cast<const char*>(of.swaps) - at,
+                     maps = reinterpret_cast<const char*>(of.textures) - at;
+        if (!part(kPlain, stages + sizeof of.tev[0] * (of.num_tev_stages < 16 ? of.num_tev_stages : 16)) || !part(swaps, maps)) return false;
+        for (uint32_t m = 0; m < 8; m++)
+            if (of.used_tex >> m & 1 && !part(maps + m * sizeof of.textures[0], maps + (m + 1) * sizeof of.textures[0])) return false;
+        return true;
+    }
+    void copy_used(const GxRenderState& from) {
+        ind = from.ind;
+        each_used(from, [&](size_t a, size_t b) {
+            std::memcpy(reinterpret_cast<char*>(this) + a, reinterpret_cast<const char*>(&from) + a, b - a);
+            return true;
+        });
+    }
+    // Apart from the serial numbers.
+    bool same_used(const GxRenderState& other) const {
+        if (ind != other.ind || num_tev_stages != other.num_tev_stages || used_tex != other.used_tex) return false;
+        return each_used(*this, [&](size_t a, size_t b) {
+            if (a == kPlain) a += sizeof serial;
+            return !std::memcmp(reinterpret_cast<const char*>(this) + a, reinterpret_cast<const char*>(&other) + a, b - a);
+        });
+    }
 };
+static_assert(offsetof(GxRenderState, serial) == GxRenderState::kPlain);
 // std140 payload for map.vert. Padded rows match GLSL vec4 arrays. A sixth coordinate
 // set has its matrix in lp[4..6] and its info in lp[7].
 struct MapUniform {
@@ -200,8 +234,10 @@ struct MapMesh {
     static constexpr size_t limit = 320;
     uint64_t id = 0;  // equal ids mean equal contents; 0: packed for this draw only
     uint32_t count = 0;
+    bool twice = false;  // 48 bytes for each vertex: see pack_twice() in gx.cpp
+    uint32_t room;       // in packets of 24 bytes
     std::unique_ptr<uint8_t[][24]> bytes;
-    explicit MapMesh(size_t room) : bytes(new uint8_t[room][24]) {}
+    explicit MapMesh(size_t packets) : room(uint32_t(packets)), bytes(new uint8_t[packets][24]) {}
 };
 inline std::atomic<bool> gpuMapEnabled{false};
 // The pixel engine's bounding box, 16 bits each from the lowest: left, right, top, bottom. The decoder writes it
@@ -215,8 +251,7 @@ struct GxDrawCall {
     std::shared_ptr<const MapSetup> setup;  // with map only
     GxPrim prim = GxPrim::Triangles;
     std::vector<GxVertex> vertices;
-    GxRenderState state;
-    uint32_t state_serial = 0;  // bumped whenever `state` is rebuilt
+    std::shared_ptr<const GxRenderState> state;  // one object for equal states, see StateStore in gx.cpp
     uint32_t tlut_serial = 0;   // bumped whenever a TLUT is loaded into the GX
 };
 struct GxCopyEfb {
@@ -248,6 +283,8 @@ public:
         (void)ram;
         (void)tluts;
     }
+    // A palette was loaded: `tluts` above has it from now on.
+    virtual void on_tlut(uint32_t place, const std::vector<uint8_t>& colours) { (void)place, (void)colours; }
     virtual void on_finish() {}
     virtual void on_poke(const GxPoke& p) { (void)p; }  // no commands are being decoded meanwhile
     virtual void on_idle() {}  // no more commands for now
@@ -346,6 +383,16 @@ constexpr uint32_t kPlayPadFromGame = 1u << 30;  // not known: make them from th
 extern std::atomic<uint32_t> play_pad[kPads];
 extern std::atomic<uint64_t> level_start;  // tests: the frame a level started, 0 before (si.cpp)
 extern std::atomic<int> autosave;  // 1: the story saves itself
+extern std::atomic<int> unlock_all;  // 1: levels, skaters, films and cheats count as unlocked; saves stay as they are
+extern std::atomic<int> turn_x, turn_y;  // 1: the right stick works the other way round
+extern std::atomic<uint16_t> right_stick[kPads];  // where it is: x, and y in the high byte, 128 in the middle, up is more
+extern std::atomic<bool> second_picks;  // the second player chooses a skater
+/// Pictures of films. The player may write the next picture into the memory of the one just drawn, before the graphics
+/// thread read it. So each is copied when it is drawn, and drawn from an address outside the memory of the console.
+constexpr uint32_t kFilmBase = 0x10000000u, kFilmRoom = 0x80000u, kFilmCopies = 8;
+uint8_t* film_room(uint32_t copy);
+/// The copy behind such an address; null for any other address.
+const uint8_t* film_copy(uint32_t addr, size_t size);
 extern std::atomic<uint16_t> pad_shake[kPads];  // percent of the motors: low byte the small one, high byte the large one
 /// The console's keyboard. ask() shows it and returns at once; false: there is none. It then calls keyboard_answer().
 struct KeyboardAsk {
@@ -355,13 +402,14 @@ struct KeyboardAsk {
 };
 extern bool (*keyboard_ask)(const KeyboardAsk&);
 extern std::atomic<bool> keyboard_open;
-void keyboard_answer(bool accepted, std::string text);
+void keyboard_answer(bool accepted, std::string text, bool failed = false);  // failed: it could not be shown
 // A complete picture of 640x448 (ARGB) that the game drew pixel by pixel, before it is shown. May be null.
 extern void (*picture_drawn)(uint32_t* argb);
 extern std::atomic<bool> loading;  // a loading picture is up, and nothing is played
 extern std::atomic<bool> pro_controller;  // the first player holds one, not Joy-Cons
 extern std::atomic<int> skip_films;  // at the start: 0 shows all films, 1 skips the logos, 2 the intro too
 extern std::atomic<uint32_t> script_shoulders[kPads];  // tests: kPlayL2 and kPlayR2 from a button script
+extern std::atomic<bool> two_players;  // the level is played in split screen
 extern std::atomic<bool> camera_button[kPads];  // the next angle of the camera
 extern std::atomic<bool> pad_motor[kPads];  // the controller should shake (si.cpp)
 
@@ -576,8 +624,8 @@ void log_flush();        // write everything pending now (exit and fatal paths)
 // Display refresh times, so the emulated video interrupt can follow the screen.
 // Renderer: how full the display queue is after a frame (1 full, 0 good, -1 thin).
 void display_level(int level, uint64_t ns);
-void display_movie(uint64_t ns);                         // a movie frame was decoded: keep the original rate
-bool display_plays_movie(uint64_t now);
+void display_movie(bool plays);                          // a film begins or ends: keep the original rate
+bool display_plays_movie();
 uint64_t display_next_vi(uint64_t at, uint64_t period);  // guest thread: next video interrupt after `at`
 void log_crash_dump();                                   // lock-free flush for the crash handler
 

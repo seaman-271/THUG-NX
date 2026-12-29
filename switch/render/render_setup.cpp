@@ -147,6 +147,8 @@ bool Renderer::create_memory() {
         log_printf("render: texture image pool failed\n");
         return false;
     }
+    freeRanges_.assign(1, FreeRange{0, imgPool_.size});
+    freeBytes_ = imgPool_.size;
     if (!efbPool_.create(device_, efbMem) || !copyPool_.create(device_, copyMem)) {
         log_printf("render: EFB image pool failed\n");
         return false;
@@ -176,6 +178,14 @@ bool Renderer::create_slots() {
         s.cpu = (uint8_t*)dkMemBlockGetCpuAddr(s.dataMem);
         s.gpu = dkMemBlockGetGpuAddr(s.dataMem);
     }
+    // And without the store.
+    storeMem_ = create_block(device_, MeshStore::kSize, DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached);
+    if (storeMem_) {
+        storeCpu_ = (uint8_t*)dkMemBlockGetCpuAddr(storeMem_);
+        storeGpu_ = dkMemBlockGetGpuAddr(storeMem_);
+    } else {
+        log_printf("render: no memory for the mesh store\n");
+    }
     // Frames render without the timing reports too.
     timerMem_ = create_block(device_, kTimerMemSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     if (timerMem_) {
@@ -198,6 +208,7 @@ void Renderer::destroy() {
         for (DkMemBlock& block : s.largeUploads) destroy_block(block);
     }
     destroy_block(timerMem_);
+    destroy_block(storeMem_);
     efbPool_.destroy();
     copyPool_.destroy();
     overlayPool_.destroy();
@@ -216,6 +227,7 @@ void Renderer::set_wide(bool wide) {
     marks_ = {};
     wide_ = wide;
     efbWf_ = float(grid().w);
+    efbHf_ = 528.0f * float(grid().h) / 448.0f;
 }
 
 void Renderer::update_efb_dims() {
@@ -224,7 +236,6 @@ void Renderer::update_efb_dims() {
     // 640x448 region ends exactly on a physical pixel boundary.
     efbW_ = grid.w;
     efbH_ = (528u * grid.h + 447u) / 448u;
-    efbHf_ = (528.0f * grid.h) / 448.0f;
     set_wide(wide_);
     copyImgW_ = efbW_;
     copyImgH_ = efbH_;

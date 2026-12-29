@@ -28,6 +28,7 @@
 #include "image_pool.h"
 #include "menu.h"
 #include "mesh_info.h"
+#include "mesh_store.h"
 #include "movie_film.h"
 #include "sprite_layout.h"
 #include "swap_drain.h"
@@ -37,6 +38,7 @@
 namespace fepor_nx {
 
 using fepor::rt::Event;
+using fepor::rt::EventGroup;
 using fepor::rt::EventKind;
 using fepor::rt::FrameQueue;
 using fepor::rt::GxPrim;
@@ -179,7 +181,8 @@ struct DrawTraits {
     uint32_t fastMode = 0;  // formula of a kFast draw
     uint32_t tevKind = 0;   // ShaderKind of a multi-stage formula, or 0
     uint32_t shaderKind = 0;
-    uint32_t specEfb = ~0u;  // EFB copy maps the last specialised shader was chosen for
+    uint32_t specEfb = ~0u;  // EFB copy maps that `spec` was chosen for
+    DkShader const* spec = nullptr;
     bool shadow = false, valid = false;
 };
 
@@ -210,10 +213,11 @@ public:
     void update_menu();
     bool handle(const Event& ev);
     void poll_stats(bool force);
-    /// Whether the GPU can draw a picture for every refresh.
-    bool has_gpu_time() {
-        gpuHasTime_ = gpuTypicalNs_ < (gpuHasTime_ ? 15800000 : 14800000);
-        return gpuHasTime_;
+    /// Draws that wait for more of their kind point to events: those must stay.
+    bool holds_events() const { return run_.open || !glow_.empty(); }
+    bool let_go() {
+        finish_run();
+        return draw_glow();
     }
     void note_busy(uint64_t ticks) { stats_.busyTicks += ticks; }
     void note_present(uint64_t ticks) { stats_.presentTicks += ticks; }
@@ -237,7 +241,9 @@ private:
         // Bytes used in each region this frame, and how many of them have left
         // the CPU cache (lists are submitted in chunks).
         uint32_t uboUsed = 0, vtxUsed = 0, stagingUsed = 0;
-        std::vector<DkMemBlock> largeUploads;  // replacement textures that did not fit into the staging memory
+        std::vector<DkMemBlock> largeUploads;  // textures that did not fit into the staging memory
+        DkMemBlock spill = nullptr;            // the last of them that still takes texels
+        uint32_t spillUsed = 0, spillSize = 0;
         uint32_t uboFlushed = 0, vtxFlushed = 0, stagingFlushed = 0, mapFlushed = 0;
         // Map vertices stay from the frame before: the same bytes are not written again.
         uint32_t mapUsed = 0, mapValid = 0, dirtyMapEnd = 0;
@@ -316,7 +322,7 @@ private:
     bool join(const DrawCall& d);
     void start_run(const DrawCall& d);
     void finish_run();
-    uint32_t run_room() const { return uint32_t(run_.indices.size() * 2 + 1024); }  // indices still to be written
+    uint32_t run_room() const { return uint32_t(run_.indexCount * 4 + 1024); }  // indices still to be written
 
     // ---- The alpha channel (alpha_area.cpp)
     struct Marks {
@@ -336,6 +342,8 @@ private:
     void draw_fill(const GuestBox* box);
     bool use_marks(DrawCall& d);
     void add_marks(const DrawCall& d, const MeshInfo* mesh);
+    StoredMesh* stored_mesh(const DrawCall& d);
+    bool hidden(const DrawCall& d, const MeshInfo& mesh) const;
     bool apply_limit(DrawCall& d) const;
 
     GlowRun glow_;
@@ -362,15 +370,23 @@ private:
 
     // render_textures.cpp
     void reset_textures();
-    uint32_t gpu_texture(const std::shared_ptr<const TexSnap>& snap, int plane, uint32_t levels = 1);
+    uint32_t gpu_texture(const TexSnap* snap, int plane, uint32_t levels = 1, bool clampS = false,
+                         bool clampT = false);
     uint32_t cached_texture(uint64_t uid);
+    bool new_image(uint64_t size, uint64_t align, uint32_t& id, uint32_t& offset);  // memory and a descriptor
+    void free_image(uint32_t id);
+    void make_room(uint32_t unused);  // lets go of textures not drawn for so many frames
     uint32_t upload_replacement(const TexSnap& snap);
     uint32_t upload_picture(const PackImage& image);
     void show_replacements();
     void remember_texture(uint64_t uid, uint32_t desc);
-    void write_texels(uint8_t* dst, const std::shared_ptr<const TexSnap>& snap, int plane);
+    void write_texels(uint8_t* dst, const TexSnap* snap, int plane);
     void upload_mipmaps(DkCmdBuf cb, const DkCopyBuf& src, const DkImageView& view, uint32_t w, uint32_t h,
                         uint32_t levels);
+    bool staging(Slot& s, size_t bytes, uint8_t*& to, DkGpuAddr& from);
+    bool upload_clamped(Slot& s, const TexSnap& snap, const DkCopyBuf& full, const DkImageView& view, uint32_t levels,
+                        bool clampS, bool clampT);
+    std::vector<uint8_t> levelFrom_, levelTo_;
 
     // render_draw.cpp
     bool on_draw(const Event& ev);
@@ -446,6 +462,11 @@ private:
     DkGpuAddr timerGpu_ = 0;
 
     Slot slots_[kFrames]{};
+    MeshStore meshStore_;
+    DkMemBlock storeMem_ = nullptr;
+    uint8_t* storeCpu_ = nullptr;
+    DkGpuAddr storeGpu_ = 0;
+    bool storeAnew_ = false;  // it was emptied: the GPU must forget what it read there
     uint32_t curSlot_ = 0;
     bool frameActive_ = false;                     // the slot's command list is open
     bool gameFrameOpen_ = false;                   // the game's frame has begun
@@ -470,10 +491,8 @@ private:
     std::vector<DkShader> specShaders_[2];
     std::unordered_map<uint64_t, uint32_t> specIndex_;
     std::unordered_set<uint64_t> specMissSeen_;
-    fepor_spec::Key lastSpecKey_;
-    DkShader const* lastSpec_ = nullptr;
-    bool lastSpecValid_ = false, lastSpecFog_ = false;
-    DrawTraits traits_;
+    static constexpr uint32_t kKeptTraits = 512;
+    std::vector<DrawTraits> traits_ = std::vector<DrawTraits>(kKeptTraits);  // by serial number
 
     // ---- The guest's framebuffer and copies of it
     int resIndex_ = 1;
@@ -507,6 +526,7 @@ private:
     // ---- Swapchain
     DkSwapchain swapchain_ = nullptr;
     DkImage swapImg_[kSwapImages]{};
+    uint32_t swapInterval_ = 1;  // refreshes per picture
     int swapImage_ = 0;  // the one of this frame
     uint32_t width_ = 0, height_ = 0;
     SwapDrain swapDrain_;
@@ -522,6 +542,7 @@ private:
     // Small direct-mapped cache in front of texMap_ (snapshot id -> descriptor).
     uint64_t texUidKey_[256] = {};
     uint32_t texUidDesc_[256] = {};
+    uint8_t descEdges_[kMaxImageDescs] = {};   // whose smaller levels keep the edges: 1 left and right, 2 top and bottom
     uint8_t descLevels_[kMaxImageDescs] = {};  // mip levels of a texture, 0 or 1 = none
     static constexpr uint8_t kReplaced = 0x80;  // added to them: from the player's folder
     // Textures shown in their original form until their replacement is there.
@@ -536,6 +557,17 @@ private:
     uint64_t replacedBytes_ = 0, replacedLimit_ = 0;
     uint32_t framesSinceReset_ = 0;
     uint32_t nextDesc_ = kDescTexBase;
+    struct OwnedImage {
+        uint64_t uid = 0;
+        uint32_t offset = 0, size = 0;  // size 0: none
+        uint32_t used = 0;              // framesSinceReset_ of the last draw
+    };
+    OwnedImage owned_[kMaxImageDescs];
+    struct FreeRange { uint32_t offset, size; };
+    std::vector<FreeRange> freeRanges_;  // of imgPool_, by offset
+    std::vector<uint32_t> freeDescs_;
+    uint64_t freeBytes_ = 0, evicted_ = 0;
+    uint32_t nextRoomCheck_ = 0;
     uint32_t texImages_ = 0;
     bool needTexReset_ = false;
     int textureMode_ = 0;
@@ -555,9 +587,16 @@ private:
         unsigned multiStageDraws = 0;  // three or more TEV stages
         bool outline = false;
         bool movie = false;
+        uint64_t film = 0;  // the picture of the film
         bool smoothed = false;  // SMAA had its turn
     };
     Scene scene_;
+    // How evenly the pictures of films follow each other: 30 per second are 33 ms, two refreshes.
+    struct FilmPace {
+        uint64_t picture = 0, tick = 0;
+        uint32_t early = 0, good = 0, late = 0, gaps = 0;  // up to 25, 42 and 59 ms, and more
+    };
+    FilmPace filmPace_;
 
     // ---- Menu and FPS counter
     DkImage overlayImg_{};
@@ -572,20 +611,27 @@ private:
     // Draws in a row with the same state, matrices and textures. The first one has bound
     // everything; its vertices and those of the others lie behind each other in the slot.
     struct Run {
+        static constexpr uint32_t kMostIndices = 48 * 1024;
         bool open = false;
-        std::shared_ptr<const GxRenderState> state;
-        std::shared_ptr<const fepor::rt::MapSetup> setup;
-        std::shared_ptr<const TexSnap> snap[8];
+        const GxRenderState* state = nullptr;
+        const fepor::rt::MapSetup* setup = nullptr;
+        const TexSnap* snap[8] = {};
         int32_t efbTex[8] = {};
         uint32_t usedTex = 0;
         DkGpuAddr base = 0;     // vertex 0
+        const uint8_t* cpu = nullptr;
+        uint32_t first = 0;     // vertex the first draw begins with
+        uint32_t stride = 0;
         uint32_t bytes = 0;     // up to the end of the last vertex
+        bool stored = false;    // in the mesh store
         uint32_t parts = 0;
         // The first draw, as it goes out when nothing joins it
         DkPrimitive prim = DkPrimitive_Triangles;
         uint32_t vertexCount = 0;
         bool indexed = false;
-        std::vector<uint16_t> indices;  // triangles
+        uint32_t low = 0, high = 0;  // the vertices of all draws lie between these
+        std::unique_ptr<uint32_t[]> indices{new uint32_t[kMostIndices]};  // triangles
+        uint32_t indexCount = 0;
     };
     Run run_;
 
@@ -595,7 +641,7 @@ private:
         uint64_t shaderDraws[kShaderKinds] = {}, multiStageDraws = 0;
         uint64_t specDraws = 0, specMisses = 0;
         uint64_t directDraws = 0, directHits = 0, rigidDraws = 0, affineDraws = 0;
-        uint64_t mapDraws = 0, mapReused = 0;
+        uint64_t mapDraws = 0, mapReused = 0, mapStored = 0, mapPlaced = 0;
         uint64_t meshInput = 0, meshRepeated = 0, meshIndexed = 0, meshHidden = 0, meshRejected = 0;
         uint64_t texHits = 0, newTextures = 0, mipTextures = 0, mipDraws = 0;
         uint64_t texUploadNs = 0, texUploadBytes = 0;
@@ -611,7 +657,8 @@ private:
     uint64_t statTick_ = 0, statSwitches_ = 0;
     uint64_t gpuLastEnd_ = 0;
     int64_t gpuTypicalNs_ = 0;  // work per picture, averaged over the last few
-    bool gpuHasTime_ = true;
+    bool smaaRests_ = false;    // see smooth_scene()
+    unsigned smaaTurns_ = 0;
     uint64_t gpuDisplayWaitNs_ = 0;  // GPU wait for the swap image, last measured frame
     // Since the start.
     uint64_t skippedDraws_ = 0, copyClobbers_ = 0, texResets_ = 0;

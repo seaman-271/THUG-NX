@@ -161,6 +161,11 @@ bool Renderer::on_present(const Event& ev) {
 bool Renderer::show_frame(const Event& ev) {
     if (frameActive_) smooth_scene();  // a scene without anything flat on it
     const bool movie = scene_.movie;
+    if (movie && scene_.film != filmPace_.picture) {
+        const uint64_t now = armGetSystemTick(), ms = armTicksToNs(now - filmPace_.tick) / 1000000;
+        if (filmPace_.tick) ++(ms < 25 ? filmPace_.early : ms < 42 ? filmPace_.good : ms < 59 ? filmPace_.late : filmPace_.gaps);
+        filmPace_.picture = scene_.film, filmPace_.tick = now;
+    }
     const bool blackSides = finish_scene();
     const bool stale = drops(ev);
     const bool drain = !ev.omit_swap && !movie && !menu_state().open.load() && swapDrain_.skip();
@@ -213,6 +218,10 @@ bool Renderer::show_frame(const Event& ev) {
     flush_data(s);
     dkQueueSubmitCommands(gpuQueue_, dkCmdBufFinishList(s.cb));
     g_render_phase.store(3, std::memory_order_relaxed);
+    // 30 pictures of a film per second: two refreshes each, however unevenly they arrive. One that is late
+    // moves all later ones, and from then on enough of them wait in the queue.
+    if (const uint32_t refreshes = movie ? 2 : 1; refreshes != swapInterval_)
+        dkSwapchainSetSwapInterval(swapchain_, swapInterval_ = refreshes);
     dkQueuePresentImage(gpuQueue_, swapchain_, image);
     g_render_phase.store(0, std::memory_order_relaxed);
     saltynx_present(area.fullWidth, area.h);  // does nothing without SaltyNX

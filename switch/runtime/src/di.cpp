@@ -170,7 +170,7 @@ struct Di::Impl {
     }
 
     void reader_loop() {
-        pin_thread("disc reader", 1, -1);
+        pin_thread("disc reader", help_core(1), four_cores() ? 0x3b : -1);
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
             // Nothing asked for: fetch ahead, one block at a time.

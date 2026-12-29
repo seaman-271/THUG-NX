@@ -60,7 +60,7 @@ void DiscCopy::stop() {
 
 void DiscCopy::run(const std::string& path, bool (*busy)()) {
     constexpr size_t kPiece = 128u << 10;  // the game waits for one of them at most
-    pin_thread("disc copy", 1, 0x3b);
+    pin_thread("disc copy", help_core(1), 0x3b);
     const uint64_t begin = profile_ns();
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) return;

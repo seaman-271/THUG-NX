@@ -10,6 +10,7 @@ namespace fepor::rt {
 void log_printf(const char* f, ...) { va_list a; va_start(a, f); std::vprintf(f, a); va_end(a); }
 uint64_t profile_ns() { return 0; }
 void pin_thread(const char*, int, int) {}
+bool four_cores() { return false; }
 }
 int main(int, char** v) {
     auto& pack = fepor_nx::texture_pack();

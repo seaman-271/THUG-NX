@@ -129,7 +129,7 @@ void clock_set_milli(int milli) {
 // 0.6 % faster until the reserve is back. Otherwise exactly 60 Hz.
 // Movies keep the original rate: their sound does not follow this clock.
 namespace {
-std::atomic<uint64_t> g_movie_at{0};
+std::atomic<bool> g_movie{false};
 std::atomic<uint64_t> g_full_at{0}, g_thin_at{0};  // last reports, now_ns() time
 constexpr uint64_t kNominal = 16666667;            // 60 Hz, ns
 constexpr uint64_t kSlower = 250000;               // per interrupt, ns
@@ -142,19 +142,16 @@ void display_level(int level, uint64_t ns) {  // renderer thread
     g_thin_at.store(level < 0 ? ns : 0, std::memory_order_relaxed);
 }
 
-void display_movie(uint64_t ns) { g_movie_at.store(ns, std::memory_order_relaxed); }
+void display_movie(bool plays) { g_movie.store(plays, std::memory_order_relaxed); }
 
-bool display_plays_movie(uint64_t now) {
-    const uint64_t at = g_movie_at.load(std::memory_order_relaxed);
-    return at != 0 && now < at + 1000000000;
-}
+bool display_plays_movie() { return g_movie.load(std::memory_order_relaxed); }
 
 uint64_t display_next_vi(uint64_t at, uint64_t period) {  // guest thread only
     auto recent = [at](const std::atomic<uint64_t>& t, uint64_t hold) {
         const uint64_t v = t.load(std::memory_order_relaxed);
         return v != 0 && at < v + hold;
     };
-    if (recent(g_movie_at, 1000000000)) return at + period;
+    if (display_plays_movie()) return at + period;
     if (recent(g_full_at, kLevelHold)) return at + kNominal + kSlower;
     if (recent(g_thin_at, kLevelHold)) return at + kNominal - kFaster;
     return at + kNominal;
@@ -175,11 +172,25 @@ void log_thread_core(const char* name) {
 #endif
 }
 
-std::atomic<uint32_t> g_profiled_threads[3];
+std::atomic<uint32_t> g_profiled_threads[4];
+
+bool four_cores() {
+#ifdef __SWITCH__
+    static const bool have = [] {
+        u64 mask = 0;
+        const Result rc = svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+        log_printf("threads-v9: cores 0x%llx (rc 0x%x), %s\n", (unsigned long long)mask, (unsigned)rc, R_SUCCEEDED(rc) && (mask & 15) == 15 ? "using the fourth" : "three to use");
+        return R_SUCCEEDED(rc) && (mask & 15) == 15;
+    }();
+    return have;
+#else
+    return false;
+#endif
+}
 
 void pin_thread(const char* name, int core, int prio) {
 #ifdef __SWITCH__
-    const int profiled = !std::strcmp(name, "guest") ? 0 : !std::strcmp(name, "gx worker") ? 1 : !std::strcmp(name, "renderer") ? 2 : -1;
+    const int profiled = !std::strcmp(name, "guest") ? 0 : !std::strcmp(name, "gx worker") ? 1 : !std::strcmp(name, "renderer") ? 2 : !std::strcmp(name, "gx helper") ? 3 : -1;
     if (profiled >= 0) g_profiled_threads[profiled].store(threadGetCurHandle(), std::memory_order_release);
     // Threads created with the default core all start on core 0 at priority
     // 0x3b, where the kernel time-slices them (guest, GX worker, audio

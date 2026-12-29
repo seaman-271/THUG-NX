@@ -82,7 +82,13 @@ void Renderer::smooth_scene() {
     if (scene_.smoothed || scene_.mapDraws < 100) return;
     scene_.smoothed = true;
     finish_run();
-    if (!menu_state().smaa.load(std::memory_order_relaxed) || !reserve(1024, 0)) return;
+    if (!menu_state().smaa.load(std::memory_order_relaxed)) return;
+    // Three passes over the picture. Leave them out where the graphics chip needs nearly a whole refresh: smooth motion is worth more. It returns when there is plenty of room, so it does not go on and off.
+    if (smaaRests_ ? gpuTypicalNs_ < 11000000 : gpuTypicalNs_ > 15400000) {
+        smaaRests_ = !smaaRests_;
+        if (++smaaTurns_ <= 40) fepor::rt::log_printf("render: SMAA %s, the picture takes %.1f ms\n", smaaRests_ ? "rests" : "is back", double(gpuTypicalNs_) / 1e6);
+    }
+    if (smaaRests_ || !reserve(1024, 0)) return;
     Slot& s = slots_[curSlot_];
     DkCmdBuf cb = s.cb;
     const NativeGrid grid = this->grid();

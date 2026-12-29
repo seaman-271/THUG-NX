@@ -29,7 +29,7 @@ public:
 
     void on_draw(GxDrawCall& d, const uint8_t* ram, const GxTluts& tluts) override {
         if (inner_) inner_->on_draw(d, ram, tluts);
-        const GxRenderState& s = d.state;
+        const GxRenderState& s = *d.state;
         bool changed = false;
         const uint64_t key = tev_shader_key(s);
         if (frags_.insert(key).second) {
@@ -102,7 +102,7 @@ public:
     void on_draw(GxDrawCall& d, const uint8_t* ram, const GxTluts& tluts) override {
         const uint64_t frame = g_stats.game_frames;
         if (frame >= from_ && frame <= to_) {
-            const GxRenderState& s = d.state;
+            const GxRenderState& s = *d.state;
             fepor_spec::Key k;
             const int32_t none[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
             fepor_spec::make_key(s, s.used_tex, none, k);
@@ -162,7 +162,7 @@ class KeySink final : public GxSink {
 public:
     KeySink(FILE* out, std::unique_ptr<GxSink> inner) : out_(out), inner_(std::move(inner)) {}
     void on_draw(GxDrawCall& d, const uint8_t* ram, const GxTluts& tluts) override {
-        const GxRenderState& s = d.state;
+        const GxRenderState& s = *d.state;
         if (!s.ind && fepor_spec::spec_candidate(s)) {
             int32_t copy[8];
             for (int m = 0; m < 8; m++) copy[m] = (s.used_tex >> m & 1) && copies_.count(s.textures[m].addr & 0x3FFFFFF) ? 0 : -1;
@@ -201,7 +201,7 @@ public:
     TexUseSink(std::string path, std::unique_ptr<GxSink> inner) : path_(std::move(path)), inner_(std::move(inner)) {}
     ~TexUseSink() override { write(); }
     void on_draw(GxDrawCall& d, const uint8_t* ram, const GxTluts& tluts) override {
-        const GxRenderState& s = d.state;
+        const GxRenderState& s = *d.state;
         uint32_t done = 0;
         for (uint32_t n = 0; n < std::min<uint32_t>(s.num_tev_stages, 16); n++) {
             const GxTevStage& t = s.tev[n];
